@@ -1,112 +1,51 @@
-# Dev Environment Variables
-# These override global defaults for development-specific settings
+# The only differences between dev and prod are the defaults of cluster_name
+# and high_availability. Everything else lives in modules/cluster.
 
 variable "cluster_name" {
-  description = "Name of the Kubernetes cluster"
+  description = "Cluster name; prefixes all resources and names the private DNS zone."
   type        = string
   default     = "talos-dev"
 }
 
-variable "environment" {
-  description = "Deployment environment"
-  type        = string
-  default     = "dev"
-}
-
-variable "talos_api_allowed_cidrs" {
-  description = "CIDR blocks allowed to access Talos API (open for dev)"
-  type        = list(string)
-  default     = ["0.0.0.0/0"]
-}
-
-variable "enable_strict_egress" {
-  description = "Whether to restrict egress traffic"
+variable "high_availability" {
+  description = "true: 3 AZs, 3 control plane nodes, NAT per AZ, 2 Tailscale routers. false: one of each."
   type        = bool
   default     = false
-}
-
-variable "common_tags" {
-  type = map(string)
 }
 
 variable "vpc_cidr_block" {
-  type = string
-}
-
-
-variable "additional_iam_policies" {
-  description = "Additional IAM policies to attach to EC2 role"
-  type        = list(string)
-  default     = []
-}
-
-variable "compute_key_name" {
-  description = "Optional EC2 key pair name attached to compute module instances."
+  description = "VPC CIDR, /16 to /20. Set in terraform.tfvars."
   type        = string
-  default     = ""
 }
 
-variable "control_plane_private_ips" {
-  description = "Optional static private IPv4 addresses for control plane instances."
-  type        = list(string)
-  default     = []
-}
-
-variable "tailscale_auth_key" {
-  description = "Tailscale auth key used by the subnet router bootstrap script"
+variable "aws_profile" {
+  description = "AWS CLI profile used for AWS API calls (not for the state backend)."
   type        = string
-  sensitive   = true
+  default     = "default"
 }
 
-variable "tailscale_advertise_routes" {
-  description = "Comma-separated CIDRs to advertise through the Tailscale router"
-  type        = string
-  default     = "10.0.0.0/16"
+variable "tags" {
+  description = "Extra tags for every AWS resource."
+  type        = map(string)
+  default     = {}
 }
 
-variable "enable_ssh_from_tailscale" {
-  description = "Allow SSH to the Tailscale router from tailscale_allowed_cidrs."
-  type        = bool
-  default     = true
-}
-
-variable "tailscale_router_key_name" {
-  description = "EC2 key pair name used for SSH access to the Tailscale router."
-  type        = string
-  default     = ""
-}
-
-variable "manage_tailscale_router_key_pair" {
-  description = "Whether Terraform should manage/import the Tailscale router EC2 key pair in AWS."
-  type        = bool
-  default     = false
-}
-
-variable "tailscale_router_public_key_path" {
-  description = "Path to the local public key file used when managing/importing the Tailscale router EC2 key pair."
-  type        = string
-  default     = ""
-}
-
-variable "tailscale_router_private_ip" {
-  description = "Optional static private IPv4 for the Tailscale router in the selected private subnet."
-  type        = string
-  default     = ""
-}
-
-variable "tailscale_router_hostname" {
-  description = "Hostname used by tailscale up for the subnet router node."
-  type        = string
-  default     = "talos-dev-tailscale-router"
-}
-
+# Versions. Upgrade running clusters with talosctl first, then update these to
+# match (ADR 007, ADR 009). Kubernetes stays on 1.36 until Cilium supports 1.37.
 variable "talos_version" {
-  description = "Talos release (vX.Y.Z). Selects the control plane AMI; its vX.Y prefix is the machine config contract."
+  description = "Talos release (vX.Y.Z)."
   type        = string
-  default     = "v1.14.1"
+  default     = "v1.14.8"
+}
 
-  validation {
-    condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+$", var.talos_version))
-    error_message = "talos_version must be a full release version such as v1.14.1."
-  }
+variable "kubernetes_version" {
+  description = "Kubernetes version (X.Y.Z)."
+  type        = string
+  default     = "1.36.8"
+}
+
+variable "cilium_version" {
+  description = "Cilium chart version (X.Y.Z)."
+  type        = string
+  default     = "1.20.5"
 }

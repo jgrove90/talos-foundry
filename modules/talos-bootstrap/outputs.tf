@@ -3,11 +3,6 @@ output "bootstrap_node" {
   value       = local.bootstrap_node
 }
 
-output "cluster_endpoint" {
-  description = "Kubernetes API endpoint used in generated Talos machine configuration."
-  value       = local.cluster_endpoint
-}
-
 output "talosconfig" {
   description = "Generated talosconfig content for cluster administration."
   value       = data.talos_client_configuration.this.talos_config

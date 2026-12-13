@@ -1,133 +1,142 @@
 # Architecture
 
-Current state as of 2026-09-23 (commit `c706de9` plus the small fixes from the baseline assessment). Nothing is deployed yet; the target is production-grade. This describes what the code does, not what it is intended to become.
+Current state as of 2026-12-13 (ADR 010 implemented). Nothing is deployed yet; the target is production-grade. This describes what the code does.
 
 ## System overview
 
-talos-foundry is a set of Terraform root modules (`enviroments/dev`, `enviroments/prod`) that each create one isolated AWS environment containing a Talos Linux Kubernetes control plane. The control plane nodes have no public IPs. Operators and Terraform itself reach them through a Tailscale subnet router running inside the VPC. After the infrastructure exists, Terraform uses the Talos provider to push machine configuration to the nodes, bootstrap etcd, and fetch a kubeconfig.
+Each environment (`enviroments/dev`, `enviroments/prod`) is a thin root module that calls `modules/cluster` once. One `apply` builds a private AWS VPC, Talos control plane nodes and Tailscale subnet routers. Terraform then reaches the nodes through Tailscale, pushes Talos machine config (with Cilium as an inline manifest), bootstraps etcd and writes `talosconfig`/`kubeconfig` locally. State lives in an S3-compatible bucket (RustFS) on the owner's TrueNAS.
 
 ```mermaid
 flowchart LR
-  subgraph Operator workstation
-    TF[terraform apply]
+  subgraph Workstation
+    TF[make apply]
     TS1[tailscale client]
   end
-  subgraph Tailscale control plane / DERP
-    TSC[(tailnet)]
-  end
+  NAS[(TrueNAS RustFS<br/>terraform state)]
+  TSAPI[(Tailscale API)]
   subgraph AWS us-west-2 VPC
-    subgraph Public subnet 0
-      NAT[fck-nat instance<br/>ASG of 1]
+    subgraph "AZ a (always)"
+      NAT0[fck-nat 0]
+      TR0[router 0]
+      CP0[Talos CP 0]
     end
-    subgraph Private subnet 0
-      TR[Tailscale subnet router<br/>AL2023 t3.micro]
-      CP0[Talos CP-0<br/>bootstrap node]
+    subgraph "AZ b, c (HA only)"
+      NAT1[fck-nat 1, 2]
+      TR1[router 1]
+      CP1[Talos CP 1, 2]
     end
-    subgraph Private subnets 1..n
-      CP1[Talos CP-1]
-      CP2[Talos CP-2]
-    end
-    IGW[Internet Gateway]
+    R53[(private zone<br/>api.cluster.internal)]
   end
-  TF -- AWS API --> AWS[(AWS APIs)]
-  TF -- Talos API :50000 / K8s :6443 --> TS1
-  TS1 <--> TSC <--> TR
-  TR -- SNAT, routes VPC CIDR --> CP0 & CP1 & CP2
-  CP0 & CP1 & CP2 & TR -- 0.0.0.0/0 --> NAT --> IGW
+  TF -- state --> NAS
+  TF -- keys, route approval, split DNS --> TSAPI
+  TF -- Talos API :50000 --> TS1
+  TS1 <-- WireGuard --> TR0 & TR1
+  TR0 & TR1 -- SNAT --> CP0 & CP1
+  CP0 -- egress --> NAT0
+  CP1 -- egress --> NAT1
 ```
 
-Dev creates only CP-0 in one AZ. Prod sets `high_availability = true`, which creates subnets in **every** available AZ in the region (4 in us-west-2) and spreads 3 control plane nodes round-robin across them.
+## The HA switch
+
+`high_availability` (bool) is the only design choice. Everything it controls is in `modules/cluster/locals.tf`:
+
+| | `false` (dev default) | `true` (prod default) |
+|---|---|---|
+| AZs (first N available, sorted) | 1 | 3 |
+| Control plane nodes (one per AZ) | 1 | 3 |
+| fck-nat instances (one per AZ, own route table) | 1 | 3 |
+| Tailscale routers (subnet 0, 1) | 1 | 2 |
+| Cilium operator replicas | 1 | 2 |
+
+Control plane instance type is `t3.medium`, routers `t3.micro`, NAT `t4g.micro` (fck-nat default).
 
 ## Components
 
 | Component | Code | Responsibility |
 |---|---|---|
-| Environment roots | `enviroments/{dev,prod}/` | Wire modules together, choose sizing (`locals.tf`), look up AMIs (`data.tf`), declare backend (`backend.tf`), expose outputs. |
-| Network | `modules/network` | VPC (DNS enabled), public subnets `cidrsubnet(vpc,8,i)` → `x.y.0.0/24…`, private subnets `cidrsubnet(vpc,8,i+10)` → `x.y.10.0/24…`, one shared public route table with IGW default route, one private route table per AZ (no default route — fck-nat adds it). |
-| NAT | external `RaJiska/terraform-aws-fck-nat` (`?ref=v1.6.1`) | Single NAT instance (t4g.micro, `ha_mode = true` → self-healing ASG of 1) in `public_subnets[0]`; injects `0.0.0.0/0` into every private route table. |
-| Security | `modules/security` | Three SGs (control plane, worker, tailscale router) with explicit rule resources; one IAM role + instance profile (`AmazonSSMManagedInstanceCore` + optional extras) shared by all instances. Worker SG exists but nothing uses it. |
-| Compute | `modules/compute` | `control_plane_count` on-demand Talos EC2 instances from the Sidero Labs AMI for the pinned `talos_version`, IMDSv2 required, optional static IPs, `ami` changes ignored (upgrade in place). Module still supports one-time spot, but it's turned off in both environments. No user data is passed, so nodes boot into Talos maintenance mode and wait for config. |
-| Tailscale router | `modules/vpn-tailscale` | AL2023 instance in `private_subnets[0]`, `source_dest_check = false`, user data installs Tailscale, enables IP forwarding, and runs `tailscale up --advertise-routes=<CIDR> --advertise-tags=tag:aws-vpc-router`. Optional managed EC2 key pair. |
-| Private DNS | `modules/private-dns` | Route 53 private hosted zone `<cluster_name>.internal` associated with the VPC; A record `api.<zone>` (TTL 60) listing every control plane private IP. This name is the Kubernetes cluster endpoint (ADR 008). |
-| Talos bootstrap | `modules/talos-bootstrap` | Generates cluster PKI (`talos_machine_secrets`), renders control plane config, applies it to the bootstrap node, runs `talos_machine_bootstrap`, applies to followers, retrieves kubeconfig, writes `talosconfig` and `kubeconfig` (mode 0600) to `enviroments/<env>/credentials/`. |
+| Environment roots | `enviroments/{dev,prod}/` | S3 backend (per-env key), provider pins and config (`default_tags`, explicit AWS profile), one `module "cluster"`, outputs. Identical except `cluster_name`/`high_availability` defaults and the state key. |
+| Composition | `modules/cluster` | HA locals, AMI lookups, wiring. |
+| Network | `modules/network` | VPC (DNS on), public `/24` at `cidrsubnet(vpc,8,i)`, private `/24` at `cidrsubnet(vpc,8,i+10)`, IGW, public route table, a private route table per AZ, fck-nat (`?ref=v1.6.1`, self-healing ASG of 1) per AZ. `private_subnet_ids` is only output after the NAT instances exist. |
+| Security | `modules/security` | Three SGs (control plane, worker, router), strict rules only (below). |
+| Compute | `modules/compute` | Talos control plane instances: pinned Sidero AMI, IMDSv2, no user data (they boot into maintenance mode), no instance profile, `ami` ignored after creation. |
+| Private DNS | `modules/private-dns` | Zone `<cluster>.internal`, A record `api` → all control plane IPs, TTL 60 (ADR 008). |
+| Tailscale router | `modules/tailscale-router` | Per router: single-use pre-authorized tagged key (`tailscale_tailnet_key`), AL2023 instance whose user data installs Tailscale from its dnf repo and runs `tailscale up`, a device lookup that waits up to 10 min for it to join, and route approval for the VPC CIDR. Plus split DNS `<cluster>.internal` → VPC base + 2, and an SSM-only IAM role. |
+| Cilium | `modules/cilium` | Renders the Cilium chart locally (`helm_template`) and emits a Talos multi-document patch: delete `KubeFlannelCNIConfig`, `KubeProxyConfig.enabled: false`, `KubeInlineManifestConfig` `cilium`. |
+| Talos bootstrap | `modules/talos-bootstrap` | Machine secrets (cluster PKI), control plane config with the Cilium patch and pinned Kubernetes, config apply (waits for the router's approved routes), etcd bootstrap, follower config apply, kubeconfig, local credential files. |
 
-## Provisioning and bootstrap flow
+## Provisioning flow
 
-Terraform's dependency graph produces roughly this order in one `apply`:
-
-1. VPC, subnets, route tables, IGW (network).
-2. SGs + IAM (security); fck-nat (in parallel with security — neither depends on the other).
-3. Control plane instances and Tailscale router (both depend only on network + security + AMI lookups; **neither depends on fck-nat**).
-4. Router user data runs on first boot: needs outbound internet (via fck-nat) to install Tailscale and join the tailnet. The advertised route may require approval in the Tailscale admin console unless an ACL `autoApprovers` rule covers `tag:aws-vpc-router`.
-5. `talos-bootstrap` (`depends_on` the CP and router modules — i.e. waits for EC2 creation, not for Tailscale readiness):
-   1. `talos_machine_secrets` — CA keys, etcd keys, bootstrap tokens. Stored **only in Terraform state**.
-   2. The `api.<zone>` record is created from the control plane IPs. Machine config is rendered with `cluster_endpoint = https://api.<cluster_name>.internal:6443`; Talos adds that hostname to the API server certificate automatically. The bootstrap node, used only for the one-time etcd bootstrap and kubeconfig retrieval, is `sort(control_plane_private_ips)[0]` (lexical string sort).
-   3. Config applied to the bootstrap node over the Talos API (port 50000) from the operator machine via Tailscale → router → node.
-   4. `talos_machine_bootstrap` initialises etcd on that node.
-   5. Config applied to remaining nodes; they join etcd.
-   6. Kubeconfig retrieved from the bootstrap node; its server is the DNS endpoint. `talosconfig` lists all control plane IPs as endpoints. Both are written to disk.
+1. Network, including the NAT instances. Private subnet IDs are released only after NAT exists, so nothing launches without egress.
+2. Security groups; private zone; Cilium render (local, needs `helm.cilium.io`).
+3. Control plane instances and routers (in parallel). Routers' user data: add Tailscale repo, install, enable forwarding, `tailscale up --advertise-routes=<vpc> --advertise-tags=tag:aws-vpc-router` with their single-use key.
+4. `data.tailscale_device` waits for each router to appear; `tailscale_device_subnet_routes` approves the VPC route; split DNS is set.
+5. `talos-bootstrap` starts only after the routes are approved (`terraform_data.network_ready`):
+   1. Config applied to the bootstrap node (`sort(ips)[0]`), then `talos_machine_bootstrap` initialises etcd.
+   2. Config applied to the other control plane nodes.
+   3. Talos brings up Kubernetes 1.36.8 and creates the Cilium objects from the inline manifest. No Flannel, no kube-proxy.
+   4. Kubeconfig retrieved; `talosconfig` (all control plane IPs as endpoints) and `kubeconfig` (DNS endpoint) written to `credentials/`.
 
 ## Network access model
 
-- Nothing in the cluster has a public IP. Only the fck-nat instance sits in a public subnet.
-- The Tailscale router advertises `tailscale_advertise_routes` (intended to equal the VPC CIDR; not derived from it automatically).
-- Tailscale on Linux SNATs subnet-routed traffic by default, so traffic from operator devices arrives at nodes with the **router's private IP** as source. The SG rules that actually admit operator traffic are therefore the SG-to-SG rules `tailscale_router_to_kube_api` (6443) and `tailscale_router_to_talos_api` (50000) — plus, in dev, `talos_api` from `0.0.0.0/0` on 50000–50001. The rules keyed on `100.64.0.0/10` (`talos_api_admin`, `tailscale_to_control_plane`, `tailscale_to_worker`) appear not to match anything in the current setup (see assessment; not yet verified against flow logs).
-- **API endpoint resolution.** Nodes resolve `api.<zone>` through the VPC resolver. Once running, nodes reach the API through KubePrism (`localhost:7445`, on by default), which balances across the control planes it discovers, so DNS is only their starting point. Operator workstations resolve the zone through Tailscale split DNS pointed at the VPC resolver (VPC base + 2). The router rewrites the query's source address, so the resolver sees it as coming from inside the VPC. This is manual tailnet configuration; see the README.
-- Control plane ↔ control plane: all traffic allowed (plus redundant narrower rules for etcd, 10251/10252, 50000).
-- Egress: dev allows all. Prod (`enable_strict_egress = true`) allows TCP 80/443 to anywhere and all traffic to the VPC CIDR. DNS (VPC resolver), IMDS and Amazon Time Sync are link-local/AWS-internal and not filtered by SGs.
+- Nothing in the cluster has a public IP; only NAT instances sit in public subnets.
+- Tailscale on Linux SNATs subnet-routed traffic, so operator and Terraform traffic arrives with the router's private IP. "From the tailnet" is therefore expressed as "from the router SG".
+- In HA mode both routers advertise the VPC CIDR; Tailscale uses one as primary and fails over.
+- Workstations resolve `api.<cluster>.internal` through split DNS → VPC resolver over the subnet route. Nodes use KubePrism (`localhost:7445`); so does Cilium.
+
+### Security groups (strict, the only mode)
+
+| SG | Ingress | Egress |
+|---|---|---|
+| control plane | all from itself; 6443 + 50000 from router; 6443 + 50001 from worker; Cilium (8472/udp VXLAN, 4240 health, 4244 Hubble, ICMP echo) from worker | 443 anywhere; all to VPC CIDR |
+| worker (unused until Karpenter) | all from itself; 10250, 50000 and Cilium ports from control plane | 443 anywhere; all to VPC CIDR |
+| router | none | 443 anywhere; all to VPC CIDR; 41641/udp + 3478/udp anywhere (direct WireGuard) |
+
+NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.254.169.123`), and SGs don't filter link-local traffic. Port 80 is not open anywhere (unverified against a real deploy).
+
+## Cilium
+
+- Overlay: VXLAN (`routing-mode: tunnel`), pod IPs from Kubernetes node `podCIDR`s (`ipam: kubernetes`) out of Talos's default `10.244.0.0/16`. Services `10.96.0.0/12`.
+- `kubeProxyReplacement: true`: Cilium's eBPF datapath does service load balancing. Envoy runs as the `cilium-envoy` DaemonSet for L7 policy, Ingress and Gateway API.
+- Hubble certificates come from a CronJob so the render is identical on every plan.
+- Inline manifests are create-only: changes reach a running cluster via `talosctl upgrade-k8s`.
 
 ## State and data
 
-There is no application database. The important persistent data is:
-
-| Data | Where it lives | Notes |
+| Data | Where | Notes |
 |---|---|---|
-| Terraform state | `enviroments/<env>/terraform.tfstate` (local backend, both envs) | Contains Talos machine secrets (cluster CA private keys), kubeconfig, talosconfig and the rendered router user data including the Tailscale auth key, in plaintext. Gitignored. Single copy on the operator's machine. |
-| Cluster credentials | `enviroments/<env>/credentials/{talosconfig,kubeconfig}` | Written by `local_sensitive_file`. Gitignored (`credentials/`). |
-| etcd | Root EBS volume of each control plane instance | Default root volume; no snapshots, no etcd backup configured. |
-| Inputs | `enviroments/<env>/terraform.tfvars` + `TF_VAR_tailscale_auth_key` | Gitignored; required variables: `vpc_cidr_block`, `common_tags` (both envs), `tailscale_auth_key` (required in dev, defaults to `""` in prod). |
+| Terraform state | RustFS on TrueNAS, `terraform-state/aws-talos-foundry/<env>/terraform.tfstate`, lockfile-based locking | Holds the Talos PKI, kubeconfig, talosconfig and (spent) Tailscale auth keys in plaintext. Protected by NAS access control; back it up (bucket versioning / ZFS snapshots). |
+| Credentials | `enviroments/<env>/credentials/` | Gitignored, mode 0600. |
+| etcd | Root EBS volume of each control plane node | No etcd backups configured yet. |
+| Inputs | `enviroments/<env>/terraform.tfvars` (just `vpc_cidr_block`), `env.sh`, AWS profile | tfvars and `env.sh` gitignored. |
 
 ## External dependencies
 
-| Dependency | Used for | Version control |
-|---|---|---|
-| AWS provider `hashicorp/aws` | everything in AWS | `~> 6.0`, locked at 6.66.0 |
-| Talos provider `siderolabs/talos` | secrets, config, bootstrap | exactly 0.12.0 |
-| `hashicorp/local`, `hashicorp/cloudinit` | credential files; pulled in by fck-nat | `~> 2.5` locked at 2.9.1; cloudinit locked at 2.4.1 |
-| fck-nat module (GitHub) | NAT instance | `?ref=v1.6.1` |
-| Sidero Labs AMIs (account 540036508848) | Talos OS | exact name `talos-<talos_version>-<region>-amd64` (default v1.14.1) |
-| Amazon Linux 2023 AMI | router OS | `most_recent`, but `ami` changes ignored on the instance |
-| Tailscale (install.sh, coordination, DERP) | operator + Terraform connectivity | Latest at boot |
+| Dependency | Pin |
+|---|---|
+| `hashicorp/aws` | `~> 6.0` (locked 6.75.0) |
+| `siderolabs/talos` | 0.12.0 |
+| `tailscale/tailscale` | 0.30.0 |
+| `hashicorp/helm` | `~> 3.3` (locked 3.3.0) |
+| `hashicorp/local`, `hashicorp/cloudinit` (via fck-nat) | `~> 2.5`; locked |
+| fck-nat module | `?ref=v1.6.1` |
+| Talos AMI | `talos-<talos_version>-us-west-2-amd64`, default v1.14.8 |
+| Kubernetes | 1.36.8 |
+| Cilium chart | 1.20.5 (`helm.cilium.io`) |
+| AL2023 AMI | most recent at router creation |
+| Tailscale package | latest stable at router boot |
 
-Each environment has a `providers.tf` (versions + `region = "us-west-2"`) and a `.terraform.lock.hcl` with hashes for linux_amd64, darwin_arm64 and darwin_amd64.
+## Authentication
 
-## Authentication and authorization
+- **AWS:** named profile (`var.aws_profile`, from `AWS_PROFILE` via the Makefile). Set explicitly so it wins over the backend's keys in `AWS_ACCESS_KEY_ID`.
+- **State backend:** RustFS keys in `env.sh` as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`.
+- **Tailscale:** OAuth client (`TAILSCALE_OAUTH_CLIENT_ID`/`SECRET` in `env.sh`), scopes `auth_keys` (tagged), `devices:core:read`, `devices:routes`, `dns`.
+- **Talos API:** mTLS client cert in `talosconfig`. Nodes in maintenance mode accept an unauthenticated config apply from anything that can reach 50000, which is only the routers and other control plane nodes.
+- **Router shell:** SSM Session Manager (`make router-shell`). No SSH keys anywhere.
 
-- **AWS**: whatever credentials/profile the operator's shell has; region fixed to `us-west-2` in each environment's `providers.tf`.
-- **Talos API**: mutual TLS using the client certificate in `talosconfig`, derived from `talos_machine_secrets`. Before first config apply, nodes are in maintenance mode and accept an unauthenticated config apply from anyone who can reach port 50000.
-- **Kubernetes API**: admin kubeconfig retrieved at bootstrap. No OIDC/RBAC setup.
-- **Tailscale**: pre-authorized auth key passed via user data; device tag `tag:aws-vpc-router` must be permitted by the tailnet ACL for that key.
-- **Instance IAM**: one role for all instances with SSM core permissions. Talos has no SSM agent, so the permission is only useful on the router.
+## Known constraints
 
-## Dev vs prod
-
-| | dev | prod |
-|---|---|---|
-| AZs / subnets | 1 | all AZs in region (4 in us-west-2) |
-| Control plane nodes | 1 × t3.medium | 3 × t3.medium |
-| Spot | no | no |
-| Egress | open | strict (80/443 + VPC) |
-| `talos_api_allowed_cidrs` default | `0.0.0.0/0` | `[]` (must be set in tfvars) |
-| SSH to router SG rule | on | off |
-| `tailscale_auth_key` | required | defaults to `""` |
-| Backend | local | local (S3 block commented out) |
-| NAT | single fck-nat in AZ 0 | same |
-
-## Known architectural constraints
-
-- **API endpoint is DNS, not load-balanced**: `api.<zone>` lists every control plane IP but has no health checks. A dead node stays in the record until the next `apply`. Go clients try the next address and nodes use KubePrism. An NLB can be added behind the same name later without certificate changes.
-- **Terraform must reach private IPs** during apply, so the Tailscale router is on the critical path of every apply that touches Talos resources.
-- **Talos version is pinned** (`talos_version`) and `ami` changes are ignored on instances. Nodes launched later (replacements) use whatever AMI `talos_version` points at then, so keep it equal to the version the cluster runs after `talosctl upgrade`.
-- **Single NAT in one AZ**: an AZ-0 outage removes internet egress for every AZ.
-- **State is local** and holds the only copy of the cluster PKI.
-- **No worker nodes, CNI customisation, CCM or storage drivers** — the cluster runs Talos defaults (Flannel, no AWS integration).
+- **API endpoint is DNS, not load-balanced:** no health checks; a dead node stays in the record until the next apply.
+- **Terraform needs the Tailscale path** for anything touching Talos resources.
+- **`ami` and router `user_data` are ignored after creation;** replace deliberately to pick up changes.
+- **Replacing a router leaves a stale tailnet device** with the same hostname; delete it before re-applying.
+- **No workers, CCM, storage drivers, etcd backups** yet.

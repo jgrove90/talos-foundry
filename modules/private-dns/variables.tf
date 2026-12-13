@@ -29,9 +29,3 @@ variable "api_record_ttl" {
   type        = number
   default     = 60
 }
-
-variable "common_tags" {
-  description = "Common tags applied to all resources."
-  type        = map(string)
-  default     = {}
-}

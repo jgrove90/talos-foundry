@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (documented retroactively; rationale inferred)
+Accepted (documented retroactively; rationale inferred). Amended by ADR 010: the router is now set up through the Tailscale Terraform provider (single-use keys, route approval, split DNS), with 2 routers in HA mode and SSM instead of SSH.
 
 ## Context
 

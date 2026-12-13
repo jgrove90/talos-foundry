@@ -40,3 +40,5 @@ terraform.rc
 # Talos/Kubernetes client credentials written by the talos-bootstrap module
 credentials/
 env.sh
+# Saved plans (Makefile: make plan)
+tfplan

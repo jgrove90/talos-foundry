@@ -14,4 +14,5 @@ ADRs 001–006 were written on 2026-09-23 by reading the existing code. They rec
 | 006 | Spot instances for control plane nodes (superseded) |
 | 007 | Pin the Talos release; upgrade nodes in place |
 | 008 | Private DNS name as the Kubernetes cluster endpoint |
-| 009 | Cilium as CNI via Talos inline manifests (proposed) |
+| 009 | Cilium as CNI via Talos inline manifests (accepted via 010) |
+| 010 | Simplified deployment model: strict SGs only, one HA switch, Tailscale provider, Cilium, RustFS state, Makefile |

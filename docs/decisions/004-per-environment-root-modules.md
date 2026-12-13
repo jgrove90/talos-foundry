@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (documented retroactively; rationale partially stated in code)
+Accepted (documented retroactively; rationale partially stated in code). Amended by ADR 010: both environments call one `modules/cluster` and differ only in defaults (`cluster_name`, `high_availability`) and state key; the duplicated wiring is gone.
 
 ## Context
 

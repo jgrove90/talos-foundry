@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Accepted through ADR 010 (2026-12-13), with two amendments there: pins are now Talos v1.14.8, Cilium 1.20.5, Kubernetes 1.36.8, and the patch uses the Talos 1.14 multi-document format (`KubeFlannelCNIConfig` deleted, `KubeProxyConfig.enabled: false`, `KubeInlineManifestConfig`). The YAML in item 1 below is the original, superseded format: Talos 1.14 rejects it.
 
 ## Context
 

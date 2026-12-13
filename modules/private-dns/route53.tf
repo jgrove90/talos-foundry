@@ -8,9 +8,7 @@ resource "aws_route53_zone" "this" {
     vpc_id = var.vpc_id
   }
 
-  tags = merge(var.common_tags, {
-    Name = var.zone_name
-  })
+  tags = { Name = var.zone_name }
 }
 
 # Stable Kubernetes API endpoint (ADR 008). One A value per control plane node;

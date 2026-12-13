@@ -1,106 +1,88 @@
 # Development
 
+Everyday commands go through the Makefile at the repo root (`make help`). `ENV=dev|prod` selects the environment (default `dev`).
+
 ## Prerequisites
 
-Verified on the owner's workstation 2026-09-23: Terraform 1.15.9, talosctl, kubectl 1.36, tailscale 1.102, aws-cli 2.34.
-
-- Terraform `>= 1.0` (the declared constraint; anything recent works).
-- AWS credentials able to manage VPC, EC2, IAM roles/instance profiles, key pairs, ASGs (fck-nat).
-- A Tailscale tailnet with:
-  - a reusable, pre-authorized auth key allowed to apply `tag:aws-vpc-router` (the tag must exist in `tagOwners`);
-  - ideally an `autoApprovers` rule so the router's advertised route is approved automatically.
-- Tailscale running on your workstation, accepting routes (`tailscale up --accept-routes` on Linux).
-- `talosctl`, `kubectl` for using the cluster afterwards.
-- **Tailscale split DNS** for `<cluster_name>.internal` → VPC resolver. It's a manual step, done once per tailnet; see the README section "Manual step: Tailscale split DNS". `terraform output tailscale_split_dns` prints the values.
+- Terraform >= 1.11 (S3 backend `use_lockfile`). Verified with 1.17.3 on 2026-12-13.
+- `make`, `talosctl` (match `talos_version`), `kubectl`, AWS CLI v2 with the Session Manager plugin, Tailscale on the workstation.
+- An AWS CLI profile with rights to manage VPC, EC2, ASGs, IAM roles/instance profiles, Route 53 private zones.
+- Tailnet one-time setup and `env.sh`: see the README ("Prerequisites").
 
 ## Configuration
 
-Each environment reads `enviroments/<env>/terraform.tfvars` (gitignored). Minimal example:
+`enviroments/<env>/terraform.tfvars` (gitignored). Minimum:
 
 ```hcl
-vpc_cidr_block             = "10.20.0.0/16"
-tailscale_advertise_routes = "10.20.0.0/16"   # keep equal to vpc_cidr_block
-common_tags = {
-  Owner = "you"
-}
-
-# prod only — must be non-empty
-talos_api_allowed_cidrs = ["10.20.0.0/16"]
-
-# optional
-# control_plane_private_ips        = ["10.20.10.10", "10.20.11.10", "10.20.12.10"]
-# tailscale_router_private_ip      = "10.20.10.5"
-# manage_tailscale_router_key_pair = true
-# tailscale_router_key_name        = "talos-prod-router"
-# tailscale_router_public_key_path = "~/.ssh/id_ed25519.pub"
+vpc_cidr_block = "10.20.0.0/16"
 ```
 
-Private subnets are `x.y.10.0/24`, `x.y.11.0/24`, … (one per AZ), so static IPs must fall in those ranges and avoid the first 4 addresses and the last one of each subnet.
+Optional: `tags`, `high_availability`, `talos_version`, `kubernetes_version`, `cilium_version`, `aws_profile` (normally set by the Makefile from `AWS_PROFILE`; a tfvars value would override it).
 
-Pass the Tailscale key through the environment, not tfvars:
+## Code workflow
 
 ```bash
-export TF_VAR_tailscale_auth_key="tskey-auth-..."
+make fmt         # format
+make validate    # fmt-check + init -backend=false + validate, both envs, in a scratch copy
+make lock        # regenerate both lock files (linux_amd64, darwin_arm64, darwin_amd64)
 ```
 
-## Upgrading Talos
+`validate` and `lock` never touch the backend or the env directories' `.terraform/`, and need no credentials. They do need the Terraform registry and GitHub.
 
-The AMI is only used when an instance is created. To upgrade a running cluster, use `talosctl upgrade --image ghcr.io/siderolabs/installer:<version>` node by node, then set `talos_version` to the same version so any replacement nodes launch on it. Changing `talos_version` alone does not upgrade running nodes, because `ami` changes are ignored.
+To check the Cilium patch without AWS, a throwaway root module that calls `modules/cilium` plus `talos_machine_secrets` and `data.talos_machine_configuration` renders a full control plane config locally. Then run `talosctl validate --config <file> --mode cloud --strict`. Everything stays local; this is how the multi-document patch was verified (ADR 010).
 
-## Everyday commands
+There are no tests, no tflint config and no CI.
+
+## Deployment workflow (owner)
 
 ```bash
-# from repo root
-terraform fmt -recursive
-
-cd enviroments/dev
-terraform init
-terraform validate
-terraform plan -out=tfplan
-terraform apply tfplan
+make init ENV=dev
+make plan ENV=dev
+make apply ENV=dev
 ```
 
-Always review the plan for `must be replaced` on `aws_instance.control_plane` — that means etcd data on that node is going away.
+`apply` only applies the saved `tfplan`. Always check the plan for `must be replaced` on `aws_instance.control_plane`: that destroys the etcd member on that node.
 
-### Validating without real credentials or touching env dirs
+State is remote (RustFS, per-environment key) with lockfile-based locking, so a second operator, or a second terminal, is blocked while an apply runs.
 
-```bash
-tmp=$(mktemp -d)
-tar --exclude=.git -cf - . | tar -x -C "$tmp"   # includes uncommitted changes
-for e in dev prod; do (cd "$tmp/enviroments/$e" && terraform init -backend=false -input=false >/dev/null && terraform validate); done
-```
+## Upgrades
 
-Both environments validate cleanly as of 2026-09-23. Do not run `terraform init` inside `enviroments/<env>` just to validate. If provider versions change, regenerate the lock file in the scratch copy with `terraform providers lock -platform=linux_amd64 -platform=darwin_arm64 -platform=darwin_amd64` and copy it back. There are no automated tests, no tflint config, no pre-commit hooks and no CI.
+| What | Roll out | Then set |
+|---|---|---|
+| Talos | `talosctl upgrade --image ghcr.io/siderolabs/installer:<v>` node by node | `talos_version` |
+| Kubernetes | `talosctl upgrade-k8s --to <v>` | `kubernetes_version` |
+| Cilium | set `cilium_version`, `make apply` | then `talosctl upgrade-k8s --to <current k8s>` to sync manifests |
+
+Check that Cilium supports the target Kubernetes version (`Documentation/network/kubernetes/requirements.rst` in the Cilium release) before moving Kubernetes. As of 2026-12-13, Cilium 1.20 supports up to 1.36.
 
 ## Using the cluster
 
 ```bash
-cd enviroments/dev
-talosctl --talosconfig credentials/talosconfig health
-talosctl --talosconfig credentials/talosconfig dashboard
-KUBECONFIG=credentials/kubeconfig kubectl get nodes
+make health ENV=dev
+make nodes ENV=dev
+make cilium ENV=dev
+make router-shell ENV=dev
+eval "$(make -s kubeconfig ENV=dev)"
 ```
 
 ## Debugging
 
 | Symptom | Check |
 |---|---|
-| `kubectl`: `no such host` for `api.<cluster>.internal` | Split DNS not configured or not accepted: check the Tailscale admin DNS settings, run `tailscale set --accept-dns=true`, then `dig api.<cluster>.internal`. |
-| Apply hangs/fails on `talos_machine_configuration_apply` | Is the router in your tailnet (`tailscale status`)? Is its route approved? Is your client accepting routes? `ping` a node's private IP. |
-| Router never joins tailnet | Router has no public IP; use SSM Session Manager (`aws ssm start-session --target <id>`) and read `/var/log/tailscale-router-bootstrap.log`. Common causes: NAT not ready when user data ran (the script does not retry the install), expired auth key, tag not permitted by ACL. User data runs only on first boot; fix and replace the instance or rerun the script manually. |
-| `terraform plan` wants to replace a control plane node | Something other than `ami` changed (subnet, private IP, market options). Do **not** apply until you understand why: replacing a node destroys its etcd member. |
-| `data.aws_ami.talos` finds no image | `talos_version` must be an exact published release (e.g. `v1.14.1`); check with `aws ec2 describe-images --owners 540036508848 --filters Name=name,Values='talos-v1.14.*-us-west-2-amd64'`. |
+| Apply waits at `data.tailscale_device.router`, then fails | The router didn't join within 10 min. `make router-shell`, read `/var/log/tailscale-router-bootstrap.log`. Causes: OAuth client doesn't own `tag:aws-vpc-router`; key expired before boot (it lasts 1 h); no egress. User data runs once: fix, then `terraform apply -replace='module.cluster.module.tailscale_router.aws_instance.router[0]'`, after deleting the old device in the Tailscale console. |
+| Apply fails on `talos_machine_configuration_apply` | Is your client accepting routes (`tailscale status`, `ping <node ip>`)? |
+| `kubectl`: `no such host` | `tailscale set --accept-dns`; `dig api.<cluster>.internal`. |
+| Backend `init` fails | `env.sh` keys, NAS reachability, TLS. Checksum errors from RustFS: add `skip_s3_checksum = true` to `backend.tf`. |
+| AWS calls fail with invalid credentials | The provider is using the wrong profile. Check `AWS_PROFILE` / `make check`. Real AWS keys must not be in `env.sh`. |
+| `data.aws_ami.talos` finds no image | `talos_version` must be an exact published release: `aws ec2 describe-images --owners 540036508848 --filters Name=name,Values='talos-v1.14.*-us-west-2-amd64'`. |
+| Plan wants to replace a control plane node | Something other than `ami` changed (subnet, AZ count). Don't apply until you understand why. |
 
-## Adding or changing things
+## Changing things
 
-- Change wiring in **both** `enviroments/dev/main.tf` and `enviroments/prod/main.tf`, then `diff` them.
-- New module inputs: add `description`, `type`, sensible default, and `validation` where there is an invariant.
-- Update `docs/architecture.md` for structural changes; add an ADR for significant decisions.
-
-## Deployment workflow
-
-Manual, from a single workstation: `plan` → review → `apply` per environment. State stays in the environment directory. There is no remote state, locking, or pipeline, so only one person should ever operate an environment, from one machine, and the state file should be backed up out of band.
+- Wiring lives in `modules/cluster`; env roots should stay identical except defaults and the state key (`diff -r enviroments/dev enviroments/prod`).
+- New inputs: `description`, `type`, `validation` where there's an invariant.
+- Structural change → update `docs/architecture.md`; significant decision → new ADR.
 
 ## Teardown
 
-`terraform destroy` in the environment directory removes everything including the cluster and its etcd data. Whether refreshing the Talos resources during destroy needs Tailscale connectivity has not been verified; keep the router up until destroy finishes. Not to be run without explicit intent.
+`make destroy ENV=dev` asks you to type the env name. It removes the cluster, its etcd data and, effectively, its PKI. Keep the routers up until it finishes: Talos resources may need the Tailscale path during refresh (not verified).
