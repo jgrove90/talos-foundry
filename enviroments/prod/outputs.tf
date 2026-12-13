@@ -24,3 +24,11 @@ output "kubeconfig_raw" {
   value       = module.talos-bootstrap.kubeconfig_raw
   sensitive   = true
 }
+
+output "tailscale_split_dns" {
+  description = "Values for the manual Tailscale split DNS entry (admin console > DNS > Add nameserver > Custom, restrict to domain)."
+  value = {
+    domain     = module.private-dns.zone_name
+    nameserver = cidrhost(var.vpc_cidr_block, 2)
+  }
+}

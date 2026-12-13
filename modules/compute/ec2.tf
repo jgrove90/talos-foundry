@@ -32,6 +32,13 @@ resource "aws_instance" "control_plane" {
   tags = merge(local.cp_tags, {
     Name = "${local.name_prefix}-cp-${count.index}"
   })
+
+  # Talos upgrades happen in place (`talosctl upgrade`), so the running OS
+  # version diverges from the launch AMI by design. Without this, bumping the
+  # AMI would replace nodes and destroy their etcd data.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 

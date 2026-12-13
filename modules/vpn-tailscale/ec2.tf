@@ -20,4 +20,11 @@ resource "aws_instance" "this" {
     Name = "${local.name_prefix}-tailscale-router"
     Role = "tailscale-router"
   })
+
+  # The AMI lookup is most_recent; without this every new AL2023 release would
+  # replace the router mid-apply and cut Terraform's path to the Talos nodes.
+  # Replace it deliberately (e.g. `terraform apply -replace=...`) to pick up a new AMI.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }

@@ -11,5 +11,8 @@ data "talos_client_configuration" "this" {
   cluster_name         = var.cluster_name
   client_configuration = talos_machine_secrets.this.client_configuration
   nodes                = local.control_plane_nodes
-  endpoints            = [local.bootstrap_node]
+  # All control planes: talosctl fails over between endpoints on its own.
+  # IPs rather than the DNS name, because Talos does not add the cluster
+  # endpoint to the Talos API certificate SANs (ADR 008).
+  endpoints = local.control_plane_nodes
 }

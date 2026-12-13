@@ -37,3 +37,6 @@ override.tf.json
 terraform.rc
 
 .env
+# Talos/Kubernetes client credentials written by the talos-bootstrap module
+credentials/
+env.sh

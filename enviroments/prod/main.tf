@@ -15,7 +15,7 @@ module "network" {
 
 # NAT Gateway for private subnet internet access
 module "fck-nat" {
-  source = "git::https://github.com/RaJiska/terraform-aws-fck-nat.git"
+  source = "git::https://github.com/RaJiska/terraform-aws-fck-nat.git?ref=v1.6.1"
 
   name   = "${var.cluster_name}-nat"
   vpc_id = module.network.vpc_id
@@ -63,12 +63,23 @@ module "talos-cp" {
   tags                        = local.common_tags
 }
 
+# Private DNS - stable Kubernetes API endpoint instead of a node IP (ADR 008)
+module "private-dns" {
+  source = "../../modules/private-dns"
+
+  zone_name   = local.private_dns_zone
+  vpc_id      = module.network.vpc_id
+  api_ips     = module.talos-cp.control_plane_private_ips
+  common_tags = local.common_tags
+}
+
 module "talos-bootstrap" {
   source = "../../modules/talos-bootstrap"
 
   cluster_name        = var.cluster_name
   control_plane_nodes = module.talos-cp.control_plane_private_ips
-  talos_version       = var.talos_version
+  cluster_endpoint    = "https://${module.private-dns.api_fqdn}:6443"
+  talos_version       = local.talos_config_contract
   config_output_dir   = "${path.module}/credentials"
 
   depends_on = [module.talos-cp, module.tailscale-vpn-router]

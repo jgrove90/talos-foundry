@@ -22,7 +22,7 @@ variable "cluster_endpoint" {
 variable "talos_version" {
   description = "Talos version contract used to generate machine secrets and config."
   type        = string
-  default     = "v1.12"
+  default     = "v1.14"
 }
 
 variable "apply_mode" {

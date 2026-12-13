@@ -101,7 +101,12 @@ variable "tailscale_router_hostname" {
 }
 
 variable "talos_version" {
-  description = "Talos version contract used by the Talos provider for bootstrap config generation."
+  description = "Talos release (vX.Y.Z). Selects the control plane AMI; its vX.Y prefix is the machine config contract."
   type        = string
-  default     = "v1.12"
+  default     = "v1.14.1"
+
+  validation {
+    condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+$", var.talos_version))
+    error_message = "talos_version must be a full release version such as v1.14.1."
+  }
 }

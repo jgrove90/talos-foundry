@@ -9,6 +9,7 @@ Terraform for provisioning a Talos Kubernetes control plane on AWS, with private
 - Security groups and IAM instance profile for cluster nodes.
 - Talos control plane EC2 instances.
 - A dedicated Tailscale router EC2 instance so Terraform and operators can reach private Talos nodes.
+- A Route 53 private hosted zone (`<cluster_name>.internal`) with `api.<zone>` pointing at all control plane nodes; this name is the Kubernetes API endpoint.
 - Talos bootstrap resources that generate `talosconfig` and `kubeconfig` into the selected environment's `credentials/` directory.
 
 This repo does not provision worker nodes directly. The current intent is control plane provisioning first, with worker capacity managed separately.
@@ -23,10 +24,11 @@ This repo does not provision worker nodes directly. The current intent is contro
 ├── modules/
 │   ├── compute/
 │   ├── network/
+│   ├── private-dns/
 │   ├── security/
 │   ├── talos-bootstrap/
 │   └── vpn-tailscale/
-└── providers.tf
+└── docs/
 ```
 
 ## Bare Minimum Prerequisites
@@ -136,6 +138,19 @@ terraform apply
 4. Approve the Tailscale router or route advertisement if your tailnet requires it.
 5. Confirm the credentials were written to [enviroments/prod/credentials](/home/jgrove/git/talos-foundry/enviroments/prod/credentials).
 
+## ⚠️ Manual step: Tailscale split DNS
+
+The generated `kubeconfig` points at `https://api.<cluster_name>.internal:6443`, a name that only resolves inside the VPC. Until your workstation can resolve it, `kubectl` will fail with a DNS error. Terraform itself is not affected, because it uses node IPs.
+
+After the first `apply` of an environment:
+
+1. Run `terraform output tailscale_split_dns` in that environment directory.
+2. In the Tailscale admin console, go to **DNS** → **Add nameserver** → **Custom**. Enter the `nameserver` IP (VPC CIDR + 2, e.g. `10.20.0.2`), turn on **Restrict to domain**, and enter the `domain` (e.g. `talos-prod.internal`).
+3. On Linux clients make sure Tailscale DNS is accepted: `tailscale set --accept-dns=true`.
+4. Check: `dig +short api.talos-prod.internal` returns the control plane IPs.
+
+This only needs redoing if the cluster name or VPC CIDR changes. TODO: automate with the `tailscale/tailscale` Terraform provider (see ADR 008).
+
 ## Minimal End-to-End Deployment Steps
 
 If you only need the shortest working path, use this checklist:
@@ -145,7 +160,8 @@ If you only need the shortest working path, use this checklist:
 3. Set the chosen environment's `terraform.tfvars` values for CIDR, tags, router key pair, and router private IP.
 4. Run `terraform init`, `terraform plan`, and `terraform apply` from `enviroments/dev` or `enviroments/prod`.
 5. In Tailscale, confirm the subnet router is online and its advertised route is approved.
-6. Use the generated `talosconfig` and `kubeconfig` from that environment's `credentials/` directory.
+6. Configure Tailscale split DNS if not already done (see the manual step above).
+7. Use the generated `talosconfig` and `kubeconfig` from that environment's `credentials/` directory.
 
 ## Using the Generated Credentials
 
@@ -185,7 +201,8 @@ Common values to review:
 
 ## Current Operational Notes
 
-- The AWS provider region is fixed in [providers.tf](/home/jgrove/git/talos-foundry/providers.tf).
+- The AWS provider region and provider versions are set in each environment's `providers.tf`; exact provider builds are locked in each environment's `.terraform.lock.hcl`.
+- The Talos release is pinned with `talos_version` (default `v1.14.1`), which selects the exact AMI and the machine config contract.
 - Production currently uses a local Terraform backend in [enviroments/prod/backend.tf](/home/jgrove/git/talos-foundry/enviroments/prod/backend.tf), so set up remote state before treating it as team-safe.
 - The Talos bootstrap phase requires private connectivity to the control plane nodes. If the Tailscale route is not active, bootstrap will fail.
 
