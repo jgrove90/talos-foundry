@@ -62,7 +62,9 @@ make health ENV=dev
 make nodes ENV=dev
 make cilium ENV=dev
 make router-shell ENV=dev
-eval "$(make -s kubeconfig ENV=dev)"
+make k9s ENV=dev
+make shell ENV=dev                     # subshell with KUBECONFIG/TALOSCONFIG set; exit to leave
+eval "$(make -s kubeconfig ENV=dev)"   # or set them in the current shell
 ```
 
 ## Debugging

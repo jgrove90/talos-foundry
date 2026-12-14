@@ -35,15 +35,17 @@ TF       := $(LOAD_ENV) TF_VAR_aws_profile=$(AWS_PROFILE) \
             env -u AWS_PROFILE -u AWS_DEFAULT_PROFILE -u AWS_SESSION_TOKEN terraform -chdir=$(TF_DIR)
 TALOSCTL := talosctl --talosconfig $(CREDS)/talosconfig
 KUBECTL  := KUBECONFIG=$(CREDS)/kubeconfig kubectl
+CLUSTER_ENV := KUBECONFIG=$(abspath $(CREDS))/kubeconfig TALOSCONFIG=$(abspath $(CREDS))/talosconfig
+need_creds = @test -f $(CREDS)/kubeconfig || { echo "no credentials for $(ENV): run make apply ENV=$(ENV)"; exit 1; }
 
 # First control plane IP / router instance ID from state (no jq needed).
 first_output = $$($(TF) output -json $(1) | tr -d '[]" \n' | cut -d, -f1)
 
 .PHONY: help check fmt fmt-check validate lock init plan apply output destroy \
-        health dashboard nodes cilium router-shell kubeconfig clean
+        health dashboard nodes cilium router-shell kubeconfig shell k9s clean
 
 help: ## Show this help
-	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 	@echo; echo "  ENV=$(ENV) (dev|prod)  AWS_PROFILE=$(AWS_PROFILE)"
 
 # --- code ----------------------------------------------------------------
@@ -95,6 +97,7 @@ apply: check ## Apply the saved tfplan (run make plan first)
 	@# A saved plan is single-use: stale after any apply, successful or not.
 	$(TF) apply tfplan || { rm -f $(TF_DIR)/tfplan; echo "apply failed; fix the cause, then make plan ENV=$(ENV) again"; exit 1; }
 	@rm -f $(TF_DIR)/tfplan
+	@echo; echo "Cluster tools: make shell ENV=$(ENV)  (or make k9s ENV=$(ENV))"
 
 output: check ## Show non-sensitive outputs
 	$(TF) output
@@ -123,7 +126,16 @@ router-shell: ## Shell on the first Tailscale router via SSM (needs session-mana
 	aws ssm start-session --profile $(AWS_PROFILE) --region us-west-2 \
 	  --target $(call first_output,tailscale_router_instance_ids)
 
-kubeconfig: ## Print export lines for this environment's credentials
+shell: ## Subshell with kubectl/k9s/talosctl pointed at ENV (exit to leave)
+	$(need_creds)
+	@echo "kubectl, k9s, talosctl -> $(ENV). Type 'exit' to go back."
+	@$(CLUSTER_ENV) TALOS_FOUNDRY_ENV=$(ENV) $${SHELL:-bash} -i
+
+k9s: ## Open k9s on ENV
+	$(need_creds)
+	@$(CLUSTER_ENV) k9s
+
+kubeconfig: ## Print export lines, for eval in your current shell
 	@echo "export KUBECONFIG=$(abspath $(CREDS))/kubeconfig"
 	@echo "export TALOSCONFIG=$(abspath $(CREDS))/talosconfig"
 

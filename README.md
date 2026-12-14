@@ -87,8 +87,12 @@ make health ENV=dev            # talosctl health
 make nodes ENV=dev             # kubectl get nodes
 make cilium ENV=dev            # Cilium pods
 make router-shell ENV=dev      # shell on the Tailscale router (SSM)
-eval "$(make -s kubeconfig ENV=dev)"   # export KUBECONFIG / TALOSCONFIG
+make k9s ENV=dev               # k9s on this cluster
+make shell ENV=dev             # subshell where kubectl/k9s/talosctl use this cluster; `exit` to leave
+eval "$(make -s kubeconfig ENV=dev)"   # same, but in your current shell
 ```
+
+These only change the environment of that command or subshell, so your default `~/.kube/config` and `~/.talos/config` (for example a home lab) stay as they are.
 
 ## Upgrades
 
