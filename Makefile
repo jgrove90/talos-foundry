@@ -42,7 +42,7 @@ need_creds = @test -f $(CREDS)/kubeconfig || { echo "no credentials for $(ENV): 
 first_output = $$($(TF) output -json $(1) | tr -d '[]" \n' | cut -d, -f1)
 
 .PHONY: help check fmt fmt-check validate lock init plan apply output destroy \
-        health dashboard nodes cilium router-shell kubeconfig shell k9s clean
+        health dashboard nodes cilium router-shell kubeconfig shell k9s karpenter clean
 
 help: ## Show this help
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -125,6 +125,11 @@ nodes: ## kubectl get nodes
 cilium: ## Cilium pod status
 	$(KUBECTL) -n kube-system get pods -l 'app.kubernetes.io/part-of=cilium' -o wide
 
+karpenter: ## Karpenter controller, NodePools, NodeClaims and nodes
+	$(KUBECTL) -n kube-system get pods -l app.kubernetes.io/name=karpenter -o wide
+	$(KUBECTL) get nodepools,nodeclaims
+	$(KUBECTL) get nodes -L karpenter.sh/nodepool,node.kubernetes.io/instance-type,topology.kubernetes.io/zone
+
 router-shell: ## Shell on the first Tailscale router via SSM (needs session-manager-plugin)
 	@command -v session-manager-plugin >/dev/null || { echo "install the AWS session-manager-plugin first (or use EC2 console > Connect > Session Manager)"; exit 1; }
 	aws ssm start-session --profile $(AWS_PROFILE) --region us-west-2 \
@@ -138,13 +143,14 @@ shell: ## Subshell with kubectl/k9s/talosctl pointed at ENV (exit to leave)
 	@rc=$$(mktemp); trap 'rm -f "$$rc"' EXIT; \
 	printf '%s\n' \
 	  '[ -f ~/.bashrc ] && . ~/.bashrc' \
+	  'unset MAKELEVEL MAKEFLAGS MFLAGS' \
 	  'export $(CLUSTER_ENV) TALOS_FOUNDRY_ENV=$(ENV)' \
 	  'echo "kubectl, k9s, talosctl -> $(ENV) (context: $$(kubectl config current-context 2>/dev/null)). Type exit to go back."' \
 	  > "$$rc"; \
 	case "$${SHELL:-bash}" in \
 	  */bash) bash --rcfile "$$rc" -i ;; \
 	  *) echo "kubectl, k9s, talosctl -> $(ENV). Type exit to go back."; \
-	     $(CLUSTER_ENV) TALOS_FOUNDRY_ENV=$(ENV) "$$SHELL" -i ;; \
+	     env -u MAKELEVEL -u MAKEFLAGS -u MFLAGS $(CLUSTER_ENV) TALOS_FOUNDRY_ENV=$(ENV) "$$SHELL" -i ;; \
 	esac
 
 k9s: ## Open k9s on ENV

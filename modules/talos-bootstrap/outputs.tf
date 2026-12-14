@@ -14,3 +14,9 @@ output "kubeconfig_raw" {
   value       = talos_cluster_kubeconfig.this.kubeconfig_raw
   sensitive   = true
 }
+
+output "worker_machine_configuration" {
+  description = "Worker machine config (contains the cluster join token and CA). Used as Karpenter user data."
+  value       = data.talos_machine_configuration.worker.machine_configuration
+  sensitive   = true
+}

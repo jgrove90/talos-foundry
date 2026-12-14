@@ -65,6 +65,20 @@ module "aws_ccm" {
   kubernetes_version = var.kubernetes_version
 }
 
+# Worker nodes on demand (ADR 011 phase 2)
+module "karpenter" {
+  source = "../karpenter"
+
+  cluster_name       = var.cluster_name
+  cluster_endpoint   = "https://${module.private_dns.api_fqdn}:6443"
+  kubernetes_version = var.kubernetes_version
+  replicas           = local.karpenter_replicas
+  cpu_limit          = local.karpenter_cpu_limit
+  ami_id             = data.aws_ami.talos.id
+  root_device_name   = data.aws_ami.talos.root_device_name
+  worker_user_data   = module.talos_bootstrap.worker_machine_configuration
+}
+
 module "talos_bootstrap" {
   source = "../talos-bootstrap"
 
@@ -77,6 +91,13 @@ module "talos_bootstrap" {
     module.cilium.talos_config_patch,
     module.aws_ccm.talos_node_patch,
     module.aws_ccm.talos_manifest_patch,
+    module.karpenter.talos_manifest_patch,
+  ]
+  # No Cilium patch for workers: it only carries cluster-wide manifests,
+  # which the control plane applies.
+  worker_config_patches = [
+    module.aws_ccm.talos_node_patch,
+    module.karpenter.talos_worker_patch,
   ]
   network_ready     = module.tailscale_router.routes_approved
   config_output_dir = var.credentials_dir

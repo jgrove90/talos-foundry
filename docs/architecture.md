@@ -63,12 +63,13 @@ Control plane instance type is `t3.medium`, routers `t3.micro`, NAT `t4g.micro` 
 | Tailscale router | `modules/tailscale-router` | Per router: single-use pre-authorized tagged key (`tailscale_tailnet_key`), AL2023 instance whose user data installs Tailscale from its dnf repo and runs `tailscale up`, a device lookup that waits up to 10 min for it to join, and route approval for the VPC CIDR. Plus split DNS `<cluster>.internal` → VPC base + 2, and an SSM-only IAM role. |
 | Cilium | `modules/cilium` | Renders the Cilium chart locally (`helm_template`) and emits a Talos multi-document patch: delete `KubeFlannelCNIConfig`, `KubeProxyConfig.enabled: false`, `KubeInlineManifestConfig` `cilium`. |
 | AWS CCM | `modules/aws-ccm` | Renders the cloud-provider-aws chart (image pinned to the Kubernetes minor, enforced by a precondition) and emits two patches: a node patch (`cluster.externalCloudProvider.enabled`, `KubeNodeConfig.registerWithFQDN`) and a control-plane-only `KubeInlineManifestConfig`. Also the IAM policy for the control plane role. |
-| Talos bootstrap | `modules/talos-bootstrap` | Machine secrets (cluster PKI), control plane config with the Cilium and CCM patches and pinned Kubernetes, config apply (waits for the router's approved routes), etcd bootstrap, follower config apply, kubeconfig, local credential files. |
+| Karpenter | `modules/karpenter` | Renders the Karpenter chart (CRDs included) plus an `EC2NodeClass` (Custom AMI family, the Talos AMI, worker config as user data, 20 GiB gp3 encrypted root, IMDSv2 hop 1) and a `NodePool` (amd64, on-demand, c/m/t families, ≥ 2 GiB memory, CPU limit, consolidation) as control-plane inline manifests. Emits the worker patch (`registerWithTaints: karpenter.sh/unregistered:NoExecute`). AWS side: worker role + instance profile (no policies), the controller IAM policy, SQS interruption queue + 5 EventBridge rules. |
+| Talos bootstrap | `modules/talos-bootstrap` | Machine secrets (cluster PKI), control plane config with the Cilium, CCM and Karpenter patches and pinned Kubernetes, the worker config (CCM node patch + Karpenter worker patch, no manifests; consumed by Karpenter, never applied by Terraform), config apply (waits for the router's approved routes), etcd bootstrap, follower config apply, kubeconfig, local credential files. |
 
 ## Provisioning flow
 
 1. Network, including the NAT instances. Private subnet IDs are released only after NAT exists, so nothing launches without egress.
-2. Security groups; private zone; control plane IAM role; Cilium and CCM renders (local, need `helm.cilium.io`, `kubernetes.github.io` and `github.com`).
+2. Security groups; private zone; control plane IAM role; Karpenter worker role, interruption queue and rules; Cilium, CCM and Karpenter renders (local, need `helm.cilium.io`, `kubernetes.github.io`, `github.com` and `public.ecr.aws`).
 3. Control plane instances and routers (in parallel). Routers' user data: add Tailscale repo, install, enable forwarding, `tailscale up --advertise-routes=<vpc> --advertise-tags=tag:aws-vpc-router` with their single-use key.
 4. `data.tailscale_device` waits for each router to appear; `tailscale_device_subnet_routes` approves the VPC route; split DNS is set.
 5. `talos-bootstrap` starts only after the routes are approved (`terraform_data.network_ready`):
@@ -89,7 +90,7 @@ Control plane instance type is `t3.medium`, routers `t3.micro`, NAT `t4g.micro` 
 | SG | Ingress | Egress |
 |---|---|---|
 | control plane | all from itself; 6443 + 50000 from router; 6443 + 50001 from worker; Cilium (8472/udp VXLAN, 4240 health, 4244 Hubble, ICMP echo) from worker | 443 anywhere; all to VPC CIDR |
-| worker (unused until Karpenter) | all from itself; 10250, 50000 and Cilium ports from control plane | 443 anywhere; all to VPC CIDR |
+| worker (Karpenter nodes; `karpenter.sh/discovery` tag) | all from itself; 10250, 50000 and Cilium ports from control plane | 443 anywhere; all to VPC CIDR |
 | router | none | 443 anywhere; all to VPC CIDR; 41641/udp + 3478/udp anywhere (direct WireGuard) |
 
 NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.254.169.123`), and SGs don't filter link-local traffic. Port 80 is not open anywhere (unverified against a real deploy).
@@ -100,6 +101,19 @@ NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.25
 - `kubeProxyReplacement: true`: Cilium's eBPF datapath does service load balancing. Envoy runs as the `cilium-envoy` DaemonSet for L7 policy, Ingress and Gateway API.
 - Hubble certificates come from a CronJob so the render is identical on every plan.
 - Inline manifests are create-only: changes reach a running cluster via `talosctl upgrade-k8s`.
+
+## Karpenter (ADR 011)
+
+- Controller on the control plane (control-plane toleration and node selector, `hostNetwork`, `system-cluster-critical`), 1 replica or 2 with HA. It never runs on nodes it manages. Credentials come from the control plane instance profile (managed policy `<cluster>-karpenter-controller`, attached in `modules/cluster/iam.tf`).
+- Non-EKS mode: `eksControlPlane: false` and `clusterEndpoint = https://api.<cluster>.internal:6443`, so it makes no EKS API calls.
+- A worker's life:
+  1. A pod is Pending.
+  2. Karpenter creates a NodeClaim and launches an instance into a discovered private subnet with the worker SG.
+  3. Talos boots from the worker config in user data and joins through `api.<cluster>.internal`, registering with `karpenter.sh/unregistered` and the CCM's `uninitialized` taint.
+  4. The CCM sets `providerID`, and Karpenter matches the node to its NodeClaim and removes its taint.
+  5. When the node is empty or underutilized, consolidation drains it and terminates it.
+- Interruptions (AWS Health scheduled changes, instance state changes, spot/rebalance/capacity-reservation warnings) reach Karpenter through EventBridge → SQS (`<cluster>`).
+- The worker config (join token and CA) sits in the `EC2NodeClass` object and in each worker's EC2 user data.
 
 ## AWS cloud-controller-manager (ADR 011)
 
@@ -130,6 +144,7 @@ NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.25
 | Kubernetes | 1.36.8 |
 | Cilium chart | 1.20.5 (`helm.cilium.io`) |
 | AWS CCM | chart 0.0.12 (`kubernetes.github.io/cloud-provider-aws`), image v1.36.2 (`modules/aws-ccm/locals.tf`) |
+| Karpenter | chart 1.15.4 (`oci://public.ecr.aws/karpenter`, `modules/karpenter/locals.tf`) |
 | AL2023 AMI | most recent at router creation |
 | Tailscale package | latest stable at router boot |
 
@@ -147,4 +162,5 @@ NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.25
 - **Terraform needs the Tailscale path** for anything touching Talos resources.
 - **`ami` and router `user_data` are ignored after creation;** replace deliberately to pick up changes.
 - **Replacing a router leaves a stale tailnet device** with the same hostname; delete it before re-applying.
-- **No workers (Karpenter is ADR 011 phase 2), storage drivers, etcd backups** yet.
+- **No storage drivers (EBS CSI) or etcd backups** yet.
+- **Workers are on-demand amd64 only**; spot and arm64 are NodePool changes for later.

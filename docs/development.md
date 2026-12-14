@@ -61,6 +61,7 @@ Check that Cilium supports the target Kubernetes version (`Documentation/network
 make health ENV=dev
 make nodes ENV=dev
 make cilium ENV=dev
+make karpenter ENV=dev
 make router-shell ENV=dev
 make k9s ENV=dev
 make shell ENV=dev                     # subshell with KUBECONFIG/TALOSCONFIG set; exit to leave

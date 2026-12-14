@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (2026-12-13, owner). Phase 1 implemented and deployed on dev 2026-12-13 (rebuild); owner confirmed the checks. Phase 2 in progress. Implementation is in two phases, each deployed and checked on dev before the next (see "Plan").
+Accepted (2026-12-13, owner). Phase 1 implemented and deployed on dev 2026-12-13 (rebuild); owner confirmed the checks. Phase 2 implemented and deployed on dev 2026-12-13: workers launch, join, get initialized and are consolidated away when empty (see "First phase 2 deploy"). Implementation is in two phases, each deployed and checked on dev before the next (see "Plan").
 
 ## Context
 
@@ -173,6 +173,53 @@ The worker config comes from `talos_machine_secrets` inside `talos-bootstrap` an
   - the uninitialized taint is gone;
   - CoreDNS is Running;
   - CCM logs show no AccessDenied.
+
+### Phase 2 implementation notes (2026-12-13)
+
+**Changes from the plan above**
+- **Worker role has no policies.** The plan said ECR read-only, but Talos workers have no ECR credential provider or SSM agent, so the permission would be unused. The role exists only because Karpenter needs an instance profile.
+- **Kubelet taint `karpenter.sh/unregistered:NoExecute`.** Karpenter's docs require it for the Custom AMI family ("Karpenter will fail to register nodes that do not have this taint").
+  - It is set through `KubeletConfig.config.registerWithTaints`, not `KubeNodeConfig.taints`.
+  - Talos keeps applying `KubeNodeConfig` taints after registration (`kubelet_spec.go`: "NodeApplyController will take ownership of the taint"), which would fight Karpenter removing it.
+  - `registerWithTaints` is not in Talos's protected kubelet fields (`pkg/machinery/kubelet`).
+- **Explicit root volume:** 20 GiB gp3, encrypted, on the AMI's root device name. The Custom family has no default block device.
+- **Controller policy is a managed policy** (`<cluster>-karpenter-controller`, 4,092 characters minified; the limit is 6,144), not inline. Inline policies on one role share 10,240 characters with the CCM's.
+- **One more EventBridge rule.** Karpenter's reference adds "EC2 Capacity Reservation Instance Interruption Warning" to the four rules in the plan.
+
+**Checked in Karpenter's source**
+- **Non-EKS mode:** `eksControlPlane` defaults to false. With `clusterEndpoint` set, `ResolveClusterEndpoint` returns early and makes no EKS call. The version provider only calls EKS in EKS mode.
+- **Tags:** `GetTags` always adds `kubernetes.io/cluster/<name>`, `karpenter.sh/nodepool` and `eks:eks-cluster-name`. So the reference IAM conditions are kept unchanged, minus EKS DescribeCluster, zonal shift and instance-profile creation.
+
+**Local render** (scratch root; the chart came from the v1.15.4 source tag because the sandbox firewall blocks public ECR's CDN, and the owner's machine uses the published OCI chart)
+- **Both configs validate** with `talosctl validate --mode cloud --strict`.
+- **Control plane inline manifests:** `cilium`, `aws-cloud-controller-manager`, `karpenter` (with 5 CRDs) and `karpenter-nodepool`.
+- **Worker config:** 3.3 KB, no manifests. Carries `externalCloudProvider`, `registerWithFQDN` and the unregistered taint.
+- **Karpenter Deployment:** host network, `dnsPolicy: Default`, control plane selector and toleration. Ports 8080/8081 don't collide with Cilium, the CCM or Talos.
+- **Stable render:** a second plan showed no changes.
+
+**To verify on deploy**
+- The controller starts with no `AccessDenied`.
+- A NodeClaim launches.
+- The instance joins as `ip-…​.compute.internal`.
+- The CCM sets `providerID`, and Karpenter registers the node and removes both taints.
+- Pods schedule, and consolidation removes the empty node.
+- Whether Talos creates the new inline manifests on config apply, or whether `talosctl upgrade-k8s` is needed (ADR 009 says create-only at bootstrap).
+
+### First phase 2 deploy (2026-12-13)
+
+**Verified**
+- `t3a.xlarge` and `t3a.medium` workers launched, booted Talos from user data, and registered as `ip-…​.us-west-2.compute.internal`.
+- The CCM set `providerID`, and Karpenter registered and initialized the NodeClaims. That took about 40–80 s from launch to registered.
+- The NodePool CPU limit held (`all available instance types exceed limits`).
+- Karpenter's own logs show no `AccessDenied`.
+- **Consolidation removed the `t3a.medium`** once the xlarge had room. After the test deployment was scaled to 0, it also removed the xlarge: NodePool at 0 nodes, no NodeClaims, only the control plane left.
+- **New inline manifests were created on config apply.** The Karpenter Deployment and NodePool appeared at the time of `make apply`, with no `talosctl upgrade-k8s`. Changes to *existing* objects (the fixes below) still need `upgrade-k8s`, because Talos skips objects that exist.
+- **Controller restarts during `talosctl upgrade-k8s`** (5 restarts, then stable). It loses its leader lease while the only API server restarts. This is an accepted cost of non-HA.
+
+**Found and fixed**
+- **A `t3a.nano` (0.5 GiB) was chosen for a small pending pod.** Talos cannot boot on it, and the NodeClaim stayed `Unknown`. Fix: NodePool requirement `karpenter.k8s.aws/instance-memory > 2047` (Talos's recommended minimum is 2 GiB).
+- **Karpenter assumed ENI-based max pods** (17 on `t3a.medium`, 58 on `t3a.xlarge`). Talos's kubelet allows 110. Fix: `EC2NodeClass.spec.kubelet.maxPods = 110`, as Karpenter's docs require for the Custom family ("must set kubelet config options to match those configured in spec.kubelet").
+- **A transient `no subnets found` at controller start.** It cleared before the first launch; no change needed.
 
 ## Alternatives Considered
 

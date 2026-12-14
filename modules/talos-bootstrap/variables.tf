@@ -34,6 +34,12 @@ variable "config_patches" {
   default     = []
 }
 
+variable "worker_config_patches" {
+  description = "YAML patches applied to the worker machine config (Karpenter user data). Keep manifests out: EC2 user data is limited to 16 KB."
+  type        = list(string)
+  default     = []
+}
+
 variable "network_ready" {
   description = "Any value that is only known once the nodes are reachable (the Tailscale router's approved routes). Config apply waits for it."
   type        = any

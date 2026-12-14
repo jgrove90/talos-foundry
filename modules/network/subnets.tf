@@ -22,9 +22,11 @@ resource "aws_subnet" "private" {
   availability_zone = local.azs[count.index]
 
   # role/internal-elb: where the AWS CCM places internal load balancers.
+  # karpenter.sh/discovery: where Karpenter launches workers (ADR 011).
   tags = {
     Name                              = "${var.name}-private-${count.index}"
     Tier                              = "private"
     "kubernetes.io/role/internal-elb" = "1"
+    "karpenter.sh/discovery"          = var.name
   }
 }
