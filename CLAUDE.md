@@ -8,7 +8,7 @@ Terraform that provisions a **self-managed Talos Linux Kubernetes control plane 
 
 Goal: **production-grade**. dev is deployed (non-HA, 2026-12-13); prod is not. State is real now: see Hard rules. The current design is ADR 010 (simplified deployment model).
 
-Scope today: VPC + fck-nat per AZ, strict security groups (the only mode), Talos control plane EC2, Tailscale subnet routers managed with the Tailscale provider, private DNS API endpoint (`api.<cluster_name>.internal`, ADR 008), Cilium as CNI and kube-proxy replacement (Talos inline manifest, ADR 009), Talos bootstrap. One user choice: `high_availability`. State: S3 backend on the owner's TrueNAS (RustFS). **No worker nodes, no cloud-controller-manager, no CI.** Planned: workers provisioned by **Karpenter**.
+Scope today: VPC + fck-nat per AZ, strict security groups (the only mode), Talos control plane EC2, Tailscale subnet routers managed with the Tailscale provider, private DNS API endpoint (`api.<cluster_name>.internal`, ADR 008), Cilium as CNI and kube-proxy replacement (Talos inline manifest, ADR 009), Talos bootstrap. One user choice: `high_availability`. State: S3 backend on the owner's TrueNAS (RustFS). **No worker nodes, no cloud-controller-manager, no CI.** Planned: workers provisioned by **Karpenter** plus the AWS cloud-controller-manager (ADR 011, accepted; phase 1 = CCM, phase 2 = Karpenter).
 
 Detailed docs:
 - `docs/architecture.md` — how the system actually works

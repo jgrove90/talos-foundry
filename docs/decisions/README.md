@@ -16,3 +16,4 @@ ADRs 001–006 were written on 2026-09-23 by reading the existing code. They rec
 | 008 | Private DNS name as the Kubernetes cluster endpoint |
 | 009 | Cilium as CNI via Talos inline manifests (accepted via 010) |
 | 010 | Simplified deployment model: strict SGs only, one HA switch, Tailscale provider, Cilium, RustFS state, Makefile |
+| 011 | Worker nodes from Karpenter (on the control plane), with the AWS cloud-controller-manager |
