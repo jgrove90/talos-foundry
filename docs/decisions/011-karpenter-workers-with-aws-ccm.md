@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (2026-12-13, owner). Phase 1 in progress. Implementation is in two phases, each deployed and checked on dev before the next (see "Plan").
+Accepted (2026-12-13, owner). Phase 1 implemented and deployed on dev 2026-12-13 (rebuild); owner confirmed the checks. Phase 2 in progress. Implementation is in two phases, each deployed and checked on dev before the next (see "Plan").
 
 ## Context
 
@@ -154,6 +154,25 @@ The worker config comes from `talos_machine_secrets` inside `talos-bootstrap` an
   - dev holds nothing yet, so the clean path is `make destroy ENV=dev` and a fresh `make apply`. The cluster PKI changes, and new credentials are written.
   - Prod is not deployed, so it starts with the final config.
 - **Adding an instance profile to an existing instance** is an in-place change (`aws_instance.iam_instance_profile` is updatable).
+
+### Phase 1 implementation notes (2026-12-13)
+
+- **Talos 1.14 layout:** `registerWithFQDN` lives in the `KubeNodeConfig` document. Talos's docs say it is "required in clouds like AWS". `externalCloudProvider` is still a v1alpha1 field. The old `machine.kubelet.registerWithFQDN` is rejected ("kubelet config is already set in v1alpha1 config"). Verified with `talosctl machineconfig patch` and `validate --mode cloud --strict` (v1.14.8) on control plane and worker configs.
+- **Hostname precedence, verified in source:** Talos 1.14 generates `HostnameConfig auto: stable`. That is the *default* layer, and the AWS metadata hostname is the *platform* layer, which wins (`network/configlayer.go`, `hostname_merge.go`). So nodes register as `ip-…​.us-west-2.compute.internal`, which is what the CCM looks up.
+- **Chart:** `aws-cloud-controller-manager` 0.0.12 (latest, 2026-09-22) still defaults to image v1.35.0, so the tag is pinned to v1.36.2 in `modules/aws-ccm/locals.tf`. A precondition fails the plan if its minor version differs from `kubernetes_version`. The chart's `hostNetworking` value is off by default and is set here.
+- **Two patches:** `talos_node_patch` for every node, `talos_manifest_patch` for control plane only. Phase 2 needs this split: the worker config is 3.2 KB without manifests. With them it would exceed EC2's 16 KB user-data limit; the control plane config is 85 KB.
+- **IAM:** the upstream control plane policy, minus volume, route and KMS actions (see `modules/aws-ccm/iam.tf`).
+- **Tags:**
+  - `kubernetes.io/cluster/<name> = owned` comes from the provider `default_tags`, so it is on every resource.
+  - Each node has exactly one security group, so the CCM's "one tagged SG per instance" rule for load balancers holds.
+  - Subnets have the ELB role tags.
+- **Local check:** rendered the CCM and Cilium into real Talos configs (scratch root, chart from the GitHub release because the sandbox firewall blocks `kubernetes.github.io`). Both configs validate. A second plan was clean, so the render is stable. A mismatched Kubernetes minor fails the precondition.
+- **Verified on the dev rebuild (owner, 2026-12-13):**
+  - the node name is the FQDN;
+  - `spec.providerID` is set;
+  - the uninitialized taint is gone;
+  - CoreDNS is Running;
+  - CCM logs show no AccessDenied.
 
 ## Alternatives Considered
 

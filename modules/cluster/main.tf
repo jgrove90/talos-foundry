@@ -17,12 +17,13 @@ module "security" {
 module "control_plane" {
   source = "../compute"
 
-  name              = var.cluster_name
-  subnet_ids        = module.network.private_subnet_ids
-  node_count        = local.control_plane_count
-  instance_type     = local.control_plane_instance_type
-  ami_id            = data.aws_ami.talos.id
-  security_group_id = module.security.control_plane_sg_id
+  name                 = var.cluster_name
+  subnet_ids           = module.network.private_subnet_ids
+  node_count           = local.control_plane_count
+  instance_type        = local.control_plane_instance_type
+  ami_id               = data.aws_ami.talos.id
+  security_group_id    = module.security.control_plane_sg_id
+  iam_instance_profile = aws_iam_instance_profile.control_plane.name
 }
 
 # Stable Kubernetes API endpoint (ADR 008)
@@ -56,6 +57,14 @@ module "cilium" {
   operator_replicas  = local.cilium_operator_replicas
 }
 
+# Provider IDs and zone labels for nodes, Service type=LoadBalancer (ADR 011)
+module "aws_ccm" {
+  source = "../aws-ccm"
+
+  cluster_name       = var.cluster_name
+  kubernetes_version = var.kubernetes_version
+}
+
 module "talos_bootstrap" {
   source = "../talos-bootstrap"
 
@@ -64,7 +73,11 @@ module "talos_bootstrap" {
   cluster_endpoint    = "https://${module.private_dns.api_fqdn}:6443"
   talos_version       = local.talos_config_contract
   kubernetes_version  = var.kubernetes_version
-  config_patches      = [module.cilium.talos_config_patch]
-  network_ready       = module.tailscale_router.routes_approved
-  config_output_dir   = var.credentials_dir
+  config_patches = [
+    module.cilium.talos_config_patch,
+    module.aws_ccm.talos_node_patch,
+    module.aws_ccm.talos_manifest_patch,
+  ]
+  network_ready     = module.tailscale_router.routes_approved
+  config_output_dir = var.credentials_dir
 }

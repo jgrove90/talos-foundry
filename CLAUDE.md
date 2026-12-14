@@ -8,7 +8,7 @@ Terraform that provisions a **self-managed Talos Linux Kubernetes control plane 
 
 Goal: **production-grade**. dev is deployed (non-HA, 2026-12-13); prod is not. State is real now: see Hard rules. The current design is ADR 010 (simplified deployment model).
 
-Scope today: VPC + fck-nat per AZ, strict security groups (the only mode), Talos control plane EC2, Tailscale subnet routers managed with the Tailscale provider, private DNS API endpoint (`api.<cluster_name>.internal`, ADR 008), Cilium as CNI and kube-proxy replacement (Talos inline manifest, ADR 009), Talos bootstrap. One user choice: `high_availability`. State: S3 backend on the owner's TrueNAS (RustFS). **No worker nodes, no cloud-controller-manager, no CI.** Planned: workers provisioned by **Karpenter** plus the AWS cloud-controller-manager (ADR 011, accepted; phase 1 = CCM, phase 2 = Karpenter).
+Scope today: VPC + fck-nat per AZ, strict security groups (the only mode), Talos control plane EC2, Tailscale subnet routers managed with the Tailscale provider, private DNS API endpoint (`api.<cluster_name>.internal`, ADR 008), Cilium as CNI and kube-proxy replacement (Talos inline manifest, ADR 009), Talos bootstrap. One user choice: `high_availability`. State: S3 backend on the owner's TrueNAS (RustFS). AWS cloud-controller-manager (ADR 011 phase 1, deployed on dev). **No worker nodes, no CI.** Next: workers provisioned by **Karpenter** (ADR 011 phase 2).
 
 Detailed docs:
 - `docs/architecture.md` — how the system actually works
@@ -20,13 +20,14 @@ Detailed docs:
 
 - `Makefile` — all everyday commands (`make help`). `env.sh` (gitignored; template `env.sh.example`) holds the state backend keys and the Tailscale OAuth client and is loaded only inside make recipes.
 - `enviroments/{dev,prod}/` — thin root modules (backend, providers, one `module "cluster"`, outputs). Identical except `cluster_name`/`high_availability` defaults and the backend `key`. (Directory name is misspelled; credentials are written inside it and the Makefile uses the path. Do not rename casually.)
-- `modules/cluster` — composition; HA locals; AMI lookups
+- `modules/cluster` — composition; HA locals; AMI lookups; control plane IAM role
 - `modules/network` — VPC, subnets, IGW, route tables, fck-nat per AZ
 - `modules/security` — strict SGs (control plane, worker, tailscale router)
 - `modules/compute` — Talos control plane EC2 instances
 - `modules/tailscale-router` — router EC2 + IAM (SSM), Tailscale keys, device wait, route approval, split DNS
 - `modules/private-dns` — Route 53 private zone + `api` record (cluster endpoint)
 - `modules/cilium` — renders the Cilium chart into a Talos 1.14 multi-document patch
+- `modules/aws-ccm` — renders the AWS cloud-controller-manager chart (node patch + manifest patch) and its IAM policy
 - `modules/talos-bootstrap` — Talos secrets, machine config apply, bootstrap, kubeconfig, local credential files
 - `enviroments/<env>/providers.tf` + `.terraform.lock.hcl` — provider pins and config, per environment. Keep both envs' copies identical.
 

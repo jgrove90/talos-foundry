@@ -99,7 +99,7 @@ These only change the environment of that command or subshell, so your default `
 All three are rolled out by `talosctl` first; then the matching variable is updated so new nodes launch on the same version.
 
 - **Talos:** `talosctl upgrade --image ghcr.io/siderolabs/installer:<version>` node by node, then set `talos_version`.
-- **Kubernetes:** `talosctl upgrade-k8s --to <version>`, then set `kubernetes_version`. Stay on 1.36 until Cilium supports 1.37.
+- **Kubernetes:** `talosctl upgrade-k8s --to <version>`, then set `kubernetes_version`. Stay on 1.36 until Cilium supports 1.37. A new minor also needs the matching AWS CCM image in `modules/aws-ccm/locals.tf` (the plan fails until it matches), pushed with another `talosctl upgrade-k8s`.
 - **Cilium:** set `cilium_version`, `make apply`, then `talosctl upgrade-k8s --to <current k8s version>` to push the new manifest. Talos only creates inline manifests at bootstrap, so the apply on its own changes nothing in the cluster.
 
 ## Troubleshooting

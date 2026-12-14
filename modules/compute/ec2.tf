@@ -1,7 +1,6 @@
 # No user data: nodes boot into Talos maintenance mode and receive their
 # machine config from the talos-bootstrap module over the Talos API.
-# No instance profile: Talos nodes need no AWS permissions until a cloud
-# controller manager or Karpenter is added.
+# The instance profile is for the AWS CCM running on these nodes (ADR 011).
 resource "aws_instance" "control_plane" {
   count = var.node_count
 
@@ -9,6 +8,7 @@ resource "aws_instance" "control_plane" {
   instance_type          = var.instance_type
   subnet_id              = var.subnet_ids[count.index]
   vpc_security_group_ids = [var.security_group_id]
+  iam_instance_profile   = var.iam_instance_profile
 
   metadata_options {
     http_tokens   = "required"

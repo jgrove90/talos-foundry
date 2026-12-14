@@ -38,11 +38,14 @@ provider "aws" {
   region  = "us-west-2"
   profile = var.aws_profile
 
+  # kubernetes.io/cluster/<name>: how the AWS CCM recognises the cluster's
+  # instances, subnets and security groups (ADR 011).
   default_tags {
     tags = merge(var.tags, {
-      Project   = "talos-foundry"
-      Cluster   = var.cluster_name
-      ManagedBy = "terraform"
+      Project                                     = "talos-foundry"
+      Cluster                                     = var.cluster_name
+      ManagedBy                                   = "terraform"
+      "kubernetes.io/cluster/${var.cluster_name}" = "owned"
     })
   }
 }

@@ -4,7 +4,7 @@ Current state as of 2026-12-13 (ADR 010 implemented). dev is deployed (non-HA); 
 
 ## System overview
 
-Each environment (`enviroments/dev`, `enviroments/prod`) is a thin root module that calls `modules/cluster` once. One `apply` builds a private AWS VPC, Talos control plane nodes and Tailscale subnet routers. Terraform then reaches the nodes through Tailscale, pushes Talos machine config (with Cilium as an inline manifest), bootstraps etcd and writes `talosconfig`/`kubeconfig` locally. State lives in an S3-compatible bucket (RustFS) on the owner's TrueNAS.
+Each environment (`enviroments/dev`, `enviroments/prod`) is a thin root module that calls `modules/cluster` once. One `apply` builds a private AWS VPC, Talos control plane nodes and Tailscale subnet routers. Terraform then reaches the nodes through Tailscale, pushes Talos machine config (with Cilium and the AWS cloud-controller-manager as inline manifests), bootstraps etcd and writes `talosconfig`/`kubeconfig` locally. State lives in an S3-compatible bucket (RustFS) on the owner's TrueNAS.
 
 ```mermaid
 flowchart LR
@@ -58,22 +58,23 @@ Control plane instance type is `t3.medium`, routers `t3.micro`, NAT `t4g.micro` 
 | Composition | `modules/cluster` | HA locals, AMI lookups, wiring. |
 | Network | `modules/network` | VPC (DNS on), public `/24` at `cidrsubnet(vpc,8,i)`, private `/24` at `cidrsubnet(vpc,8,i+10)`, IGW, public route table, a private route table per AZ, fck-nat (`?ref=v1.6.1`, self-healing ASG of 1) per AZ. `private_subnet_ids` is only output after the NAT instances exist. |
 | Security | `modules/security` | Three SGs (control plane, worker, router), strict rules only (below). |
-| Compute | `modules/compute` | Talos control plane instances: pinned Sidero AMI, IMDSv2, no user data (they boot into maintenance mode), no instance profile, `ami` ignored after creation. |
+| Compute | `modules/compute` | Talos control plane instances: pinned Sidero AMI, IMDSv2, no user data (they boot into maintenance mode), the control plane instance profile (`modules/cluster/iam.tf`, CCM policy), `ami` ignored after creation. |
 | Private DNS | `modules/private-dns` | Zone `<cluster>.internal`, A record `api` → all control plane IPs, TTL 60 (ADR 008). |
 | Tailscale router | `modules/tailscale-router` | Per router: single-use pre-authorized tagged key (`tailscale_tailnet_key`), AL2023 instance whose user data installs Tailscale from its dnf repo and runs `tailscale up`, a device lookup that waits up to 10 min for it to join, and route approval for the VPC CIDR. Plus split DNS `<cluster>.internal` → VPC base + 2, and an SSM-only IAM role. |
 | Cilium | `modules/cilium` | Renders the Cilium chart locally (`helm_template`) and emits a Talos multi-document patch: delete `KubeFlannelCNIConfig`, `KubeProxyConfig.enabled: false`, `KubeInlineManifestConfig` `cilium`. |
-| Talos bootstrap | `modules/talos-bootstrap` | Machine secrets (cluster PKI), control plane config with the Cilium patch and pinned Kubernetes, config apply (waits for the router's approved routes), etcd bootstrap, follower config apply, kubeconfig, local credential files. |
+| AWS CCM | `modules/aws-ccm` | Renders the cloud-provider-aws chart (image pinned to the Kubernetes minor, enforced by a precondition) and emits two patches: a node patch (`cluster.externalCloudProvider.enabled`, `KubeNodeConfig.registerWithFQDN`) and a control-plane-only `KubeInlineManifestConfig`. Also the IAM policy for the control plane role. |
+| Talos bootstrap | `modules/talos-bootstrap` | Machine secrets (cluster PKI), control plane config with the Cilium and CCM patches and pinned Kubernetes, config apply (waits for the router's approved routes), etcd bootstrap, follower config apply, kubeconfig, local credential files. |
 
 ## Provisioning flow
 
 1. Network, including the NAT instances. Private subnet IDs are released only after NAT exists, so nothing launches without egress.
-2. Security groups; private zone; Cilium render (local, needs `helm.cilium.io`).
+2. Security groups; private zone; control plane IAM role; Cilium and CCM renders (local, need `helm.cilium.io`, `kubernetes.github.io` and `github.com`).
 3. Control plane instances and routers (in parallel). Routers' user data: add Tailscale repo, install, enable forwarding, `tailscale up --advertise-routes=<vpc> --advertise-tags=tag:aws-vpc-router` with their single-use key.
 4. `data.tailscale_device` waits for each router to appear; `tailscale_device_subnet_routes` approves the VPC route; split DNS is set.
 5. `talos-bootstrap` starts only after the routes are approved (`terraform_data.network_ready`):
    1. Config applied to the bootstrap node (`sort(ips)[0]`), then `talos_machine_bootstrap` initialises etcd.
    2. Config applied to the other control plane nodes.
-   3. Talos brings up Kubernetes 1.36.8 and creates the Cilium objects from the inline manifest. No Flannel, no kube-proxy.
+   3. Talos brings up Kubernetes 1.36.8 and creates the Cilium and CCM objects from the inline manifests. No Flannel, no kube-proxy. The node registers as `ip-…​.us-west-2.compute.internal` with the `node.cloudprovider.kubernetes.io/uninitialized` taint; the CCM sets its `providerID` and zone labels and removes the taint, after which CoreDNS schedules.
    4. Kubeconfig retrieved; `talosconfig` (all control plane IPs as endpoints) and `kubeconfig` (DNS endpoint) written to `credentials/`.
 
 ## Network access model
@@ -100,6 +101,12 @@ NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.25
 - Hubble certificates come from a CronJob so the render is identical on every plan.
 - Inline manifests are create-only: changes reach a running cluster via `talosctl upgrade-k8s`.
 
+## AWS cloud-controller-manager (ADR 011)
+
+- DaemonSet on control plane nodes, `hostNetwork` (IMDS hop limit 1 keeps ordinary pods away from the instance profile), `--configure-cloud-routes=false` (Cilium owns pod routing).
+- Finds the cluster's AWS resources by the `kubernetes.io/cluster/<cluster_name> = owned` tag (provider `default_tags`) and load balancer subnets by `kubernetes.io/role/elb` (public) / `kubernetes.io/role/internal-elb` (private).
+- Gives nodes `spec.providerID` (`aws:///<az>/<instance-id>`, needed by Karpenter) and `topology.kubernetes.io/zone`; implements `Service type=LoadBalancer`. EBS volumes need the EBS CSI driver (not installed).
+
 ## State and data
 
 | Data | Where | Notes |
@@ -122,6 +129,7 @@ NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.25
 | Talos AMI | `talos-<talos_version>-us-west-2-amd64`, default v1.14.8 |
 | Kubernetes | 1.36.8 |
 | Cilium chart | 1.20.5 (`helm.cilium.io`) |
+| AWS CCM | chart 0.0.12 (`kubernetes.github.io/cloud-provider-aws`), image v1.36.2 (`modules/aws-ccm/locals.tf`) |
 | AL2023 AMI | most recent at router creation |
 | Tailscale package | latest stable at router boot |
 
@@ -139,4 +147,4 @@ NTP needs no rule: Talos's AWS platform and AL2023 use Amazon Time Sync (`169.25
 - **Terraform needs the Tailscale path** for anything touching Talos resources.
 - **`ami` and router `user_data` are ignored after creation;** replace deliberately to pick up changes.
 - **Replacing a router leaves a stale tailnet device** with the same hostname; delete it before re-applying.
-- **No workers, CCM, storage drivers, etcd backups** yet.
+- **No workers (Karpenter is ADR 011 phase 2), storage drivers, etcd backups** yet.

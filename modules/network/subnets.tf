@@ -6,7 +6,12 @@ resource "aws_subnet" "public" {
   availability_zone       = local.azs[count.index]
   map_public_ip_on_launch = true
 
-  tags = { Name = "${var.name}-public-${count.index}", Tier = "public" }
+  # role/elb: where the AWS CCM places internet-facing load balancers.
+  tags = {
+    Name                     = "${var.name}-public-${count.index}"
+    Tier                     = "public"
+    "kubernetes.io/role/elb" = "1"
+  }
 }
 
 resource "aws_subnet" "private" {
@@ -16,5 +21,10 @@ resource "aws_subnet" "private" {
   cidr_block        = cidrsubnet(var.cidr_block, 8, count.index + 10)
   availability_zone = local.azs[count.index]
 
-  tags = { Name = "${var.name}-private-${count.index}", Tier = "private" }
+  # role/internal-elb: where the AWS CCM places internal load balancers.
+  tags = {
+    Name                              = "${var.name}-private-${count.index}"
+    Tier                              = "private"
+    "kubernetes.io/role/internal-elb" = "1"
+  }
 }

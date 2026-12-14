@@ -88,7 +88,10 @@ check: ## Check env.sh, required variables and terraform.tfvars
 init: check ## terraform init (connects to the state backend)
 	$(TF) init
 
-plan: check ## terraform plan, saved to tfplan
+# init is idempotent and quick; running it first means a new module or
+# provider never fails with "Module not installed".
+plan: check ## terraform plan, saved to tfplan (runs init first)
+	@$(TF) init -input=false >/dev/null
 	$(TF) plan -out=tfplan
 	@echo; echo "Look for 'must be replaced' on aws_instance.control_plane: that destroys etcd data on that node."
 
@@ -105,6 +108,7 @@ output: check ## Show non-sensitive outputs
 destroy: check ## Destroy the environment (asks for confirmation)
 	@echo "This destroys $(ENV), including etcd data and the cluster PKI in state."
 	@read -r -p "Type '$(ENV)' to continue: " ans; [ "$$ans" = "$(ENV)" ] || { echo aborted; exit 1; }
+	@$(TF) init -input=false >/dev/null
 	$(TF) destroy
 
 # --- cluster -------------------------------------------------------------
@@ -126,10 +130,22 @@ router-shell: ## Shell on the first Tailscale router via SSM (needs session-mana
 	aws ssm start-session --profile $(AWS_PROFILE) --region us-west-2 \
 	  --target $(call first_output,tailscale_router_instance_ids)
 
+# bash: the variables are set in an rcfile *after* ~/.bashrc, so a
+# KUBECONFIG/TALOSCONFIG exported there (e.g. for a home lab) cannot win.
+# Other shells inherit them from the environment instead.
 shell: ## Subshell with kubectl/k9s/talosctl pointed at ENV (exit to leave)
 	$(need_creds)
-	@echo "kubectl, k9s, talosctl -> $(ENV). Type 'exit' to go back."
-	@$(CLUSTER_ENV) TALOS_FOUNDRY_ENV=$(ENV) $${SHELL:-bash} -i
+	@rc=$$(mktemp); trap 'rm -f "$$rc"' EXIT; \
+	printf '%s\n' \
+	  '[ -f ~/.bashrc ] && . ~/.bashrc' \
+	  'export $(CLUSTER_ENV) TALOS_FOUNDRY_ENV=$(ENV)' \
+	  'echo "kubectl, k9s, talosctl -> $(ENV) (context: $$(kubectl config current-context 2>/dev/null)). Type exit to go back."' \
+	  > "$$rc"; \
+	case "$${SHELL:-bash}" in \
+	  */bash) bash --rcfile "$$rc" -i ;; \
+	  *) echo "kubectl, k9s, talosctl -> $(ENV). Type exit to go back."; \
+	     $(CLUSTER_ENV) TALOS_FOUNDRY_ENV=$(ENV) "$$SHELL" -i ;; \
+	esac
 
 k9s: ## Open k9s on ENV
 	$(need_creds)

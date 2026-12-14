@@ -32,3 +32,8 @@ variable "security_group_id" {
   description = "Control plane security group."
   type        = string
 }
+
+variable "iam_instance_profile" {
+  description = "Instance profile name for control plane nodes (AWS CCM permissions)."
+  type        = string
+}
