@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (2026-12-13). Implemented the same day; validated (`make validate`, `talosctl validate`), **not deployed**.
+Accepted (2026-12-13). Implemented the same day; validated (`make validate`, `talosctl validate`). **dev deployed by the owner 2026-12-13** (non-HA); prod not deployed.
 
 Amends ADR 002 (Tailscale router: now provider-managed), ADR 004 (env roots become thin wrappers) and ADR 009 (accepted; versions updated; patch format changed for Talos 1.14, see "Findings during implementation").
 
@@ -169,7 +169,11 @@ At the repo root. `ENV=dev|prod` (default dev), `AWS_PROFILE` (default `default`
   The generated control plane config passes `talosctl validate --mode cloud --strict` (v1.14.8). Rendered values checked: `kube-proxy-replacement: true`, `ipam: kubernetes`, VXLAN tunnel, agent uses `localhost:7445`, `cilium-envoy` DaemonSet present, Hubble certs via CronJob. A second render is identical (`plan -detailed-exitcode` = 0). Manifest size about 62 KB.
 - `tailscale_device.wait_for` must be a literal: the provider validates it before variables are known.
 - `make lock` resolved fresh versions: AWS provider 6.66.0 → 6.75.0 (nothing deployed, so no state concern).
-- Not verified (needs a real deploy): Tailscale OAuth scopes are as listed; the RustFS backend with `use_lockfile` through Terraform; dropping port 80 egress; the router `tailscale up` flow; the stale-device lookup behaviour.
+- Verified by the first dev deploy (2026-12-13): the OAuth scopes as listed; the RustFS backend with `use_lockfile`; the router install and `tailscale up` flow without port 80 egress; route approval; split DNS; bootstrap with Cilium (no kube-proxy, no Flannel). Still not verified: the stale-device lookup behaviour; HA mode.
+- First-deploy findings:
+  - A tailnet policy that is not allow-all must grant the owner's devices the VPC CIDR. Without it the router is invisible to the client and the apply hangs at `talos_machine_configuration_apply` until timeout. Added to the README setup steps.
+  - `hubble-generate-certs` stays Pending on a control-plane-only cluster (no toleration); harmless, resolves when workers exist (ADR 011).
+  - `make apply` now deletes the saved plan when the apply fails (it is stale either way); `make router-shell` checks for the SSM plugin.
 
 ## Alternatives Considered
 
@@ -197,7 +201,6 @@ The deployment ends up with one real choice (HA), no security toggles, and no ma
 - Replacing a router leaves the old device in the tailnet under the same hostname, and the `tailscale_device` lookup can then match the stale one. Runbook item: delete the old device in the admin console before re-applying. Not verified yet whether the provider errors or picks one.
 - HA costs more: 3 AZs of subnets, up to 3 NAT instances, 2 routers.
 - Cilium/Kubernetes upgrade procedure from ADR 009 (`talosctl upgrade-k8s`) applies.
-- Port 80 egress removal is unverified against a real deploy.
 
 ## Date
 

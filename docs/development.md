@@ -70,7 +70,7 @@ eval "$(make -s kubeconfig ENV=dev)"
 | Symptom | Check |
 |---|---|
 | Apply waits at `data.tailscale_device.router`, then fails | The router didn't join within 10 min. `make router-shell`, read `/var/log/tailscale-router-bootstrap.log`. Causes: OAuth client doesn't own `tag:aws-vpc-router`; key expired before boot (it lasts 1 h); no egress. User data runs once: fix, then `terraform apply -replace='module.cluster.module.tailscale_router.aws_instance.router[0]'`, after deleting the old device in the Tailscale console. |
-| Apply fails on `talos_machine_configuration_apply` | Is your client accepting routes (`tailscale status`, `ping <node ip>`)? |
+| Apply fails on `talos_machine_configuration_apply` | `ip route get <node ip>` must say `dev tailscale0`. Not: `tailscale set --accept-routes`. `tailscale ping <node ip>` says "no matching peer": the tailnet policy doesn't grant your devices the VPC CIDR, or the route isn't approved. |
 | `kubectl`: `no such host` | `tailscale set --accept-dns`; `dig api.<cluster>.internal`. |
 | Backend `init` fails | `env.sh` keys, NAS reachability, TLS. Checksum errors from RustFS: add `skip_s3_checksum = true` to `backend.tf`. |
 | AWS calls fail with invalid credentials | The provider is using the wrong profile. Check `AWS_PROFILE` / `make check`. Real AWS keys must not be in `env.sh`. |

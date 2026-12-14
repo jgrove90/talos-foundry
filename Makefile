@@ -92,7 +92,8 @@ plan: check ## terraform plan, saved to tfplan
 
 apply: check ## Apply the saved tfplan (run make plan first)
 	@test -f $(TF_DIR)/tfplan || { echo "no saved plan: run make plan ENV=$(ENV)"; exit 1; }
-	$(TF) apply tfplan
+	@# A saved plan is single-use: stale after any apply, successful or not.
+	$(TF) apply tfplan || { rm -f $(TF_DIR)/tfplan; echo "apply failed; fix the cause, then make plan ENV=$(ENV) again"; exit 1; }
 	@rm -f $(TF_DIR)/tfplan
 
 output: check ## Show non-sensitive outputs
@@ -117,7 +118,8 @@ nodes: ## kubectl get nodes
 cilium: ## Cilium pod status
 	$(KUBECTL) -n kube-system get pods -l 'app.kubernetes.io/part-of=cilium' -o wide
 
-router-shell: ## Shell on the first Tailscale router via SSM
+router-shell: ## Shell on the first Tailscale router via SSM (needs session-manager-plugin)
+	@command -v session-manager-plugin >/dev/null || { echo "install the AWS session-manager-plugin first (or use EC2 console > Connect > Session Manager)"; exit 1; }
 	aws ssm start-session --profile $(AWS_PROFILE) --region us-west-2 \
 	  --target $(call first_output,tailscale_router_instance_ids)
 

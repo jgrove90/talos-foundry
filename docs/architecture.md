@@ -1,6 +1,6 @@
 # Architecture
 
-Current state as of 2026-12-13 (ADR 010 implemented). Nothing is deployed yet; the target is production-grade. This describes what the code does.
+Current state as of 2026-12-13 (ADR 010 implemented). dev is deployed (non-HA); prod is not. The target is production-grade. This describes what the code does.
 
 ## System overview
 

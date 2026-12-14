@@ -6,7 +6,7 @@ Guidance for Claude (and other agents) working in this repository.
 
 Terraform that provisions a **self-managed Talos Linux Kubernetes control plane on AWS EC2** (us-west-2), reachable only over a **Tailscale subnet router**, and bootstraps the cluster with the `siderolabs/talos` Terraform provider. Output is a working control plane plus `talosconfig`/`kubeconfig` written to `enviroments/<env>/credentials/`.
 
-Goal: **production-grade**. Nothing is deployed yet (2026-12-13). The current design is ADR 010 (simplified deployment model).
+Goal: **production-grade**. dev is deployed (non-HA, 2026-12-13); prod is not. State is real now: see Hard rules. The current design is ADR 010 (simplified deployment model).
 
 Scope today: VPC + fck-nat per AZ, strict security groups (the only mode), Talos control plane EC2, Tailscale subnet routers managed with the Tailscale provider, private DNS API endpoint (`api.<cluster_name>.internal`, ADR 008), Cilium as CNI and kube-proxy replacement (Talos inline manifest, ADR 009), Talos bootstrap. One user choice: `high_availability`. State: S3 backend on the owner's TrueNAS (RustFS). **No worker nodes, no cloud-controller-manager, no CI.** Planned: workers provisioned by **Karpenter**.
 
@@ -32,7 +32,7 @@ Detailed docs:
 
 ## Manual steps the owner does outside Terraform
 
-- Tailscale, once per tailnet: `tagOwners` entry for `tag:aws-vpc-router`, and an OAuth client (scopes `auth_keys` tagged, `devices:core:read`, `devices:routes`, `dns`). Route approval and split DNS are Terraform-managed now. Terraform deliberately does not manage the policy file (`tailscale_acl` would overwrite the whole thing).
+- Tailscale, once per tailnet: `tagOwners` entry for `tag:aws-vpc-router`, a grant letting the owner's devices reach the VPC CIDR (unless the policy is still allow-all), and an OAuth client (scopes `auth_keys` tagged, `devices:core:read`, `devices:routes`, `dns`). Route approval and split DNS are Terraform-managed now. Terraform deliberately does not manage the policy file (`tailscale_acl` would overwrite the whole thing).
 - When a router is replaced: delete the stale device in the Tailscale console.
 - `env.sh`, AWS profile, TrueNAS/RustFS bucket.
 

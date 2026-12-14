@@ -50,8 +50,12 @@ Tools: Terraform >= 1.11, `make`, `talosctl`, `kubectl`, AWS CLI (for `make rout
    ```json
    "tagOwners": { "tag:aws-vpc-router": ["autogroup:admin"] }
    ```
-2. Create an OAuth client (admin console → Settings → Trust credentials) with scopes `auth_keys` (tag `tag:aws-vpc-router`), `devices:core:read`, `devices:routes` and `dns`.
-3. On Linux workstations, accept routes and DNS: `tailscale set --accept-routes --accept-dns`.
+2. Let your devices reach the VPC. Only needed if you replaced the default allow-all policy; without it the router is invisible to you (`tailscale ping <node ip>`: "no matching peer") and the apply hangs at `talos_machine_configuration_apply`. Use your VPC CIDR:
+   ```json
+   "grants": [{ "src": ["autogroup:member"], "dst": ["10.20.0.0/16"], "ip": ["*"] }]
+   ```
+3. Create an OAuth client (admin console → Settings → Trust credentials) with scopes `auth_keys` (tag `tag:aws-vpc-router`), `devices:core:read`, `devices:routes` and `dns`.
+4. On Linux workstations, accept routes and DNS: `tailscale set --accept-routes --accept-dns`.
 
 Terraform does the rest: auth keys, route approval and split DNS. It doesn't manage the policy file, because that would overwrite your other tailnet rules.
 
@@ -97,6 +101,7 @@ All three are rolled out by `talosctl` first; then the matching variable is upda
 ## Troubleshooting
 
 - **Apply hangs at `data.tailscale_device.router`:** the router hasn't joined within 10 minutes. Open a shell on it (`make router-shell`, or the EC2 serial console) and read `/var/log/tailscale-router-bootstrap.log`. Common causes: the OAuth client doesn't own `tag:aws-vpc-router`, or the NAT isn't passing traffic.
+- **Apply hangs at `talos_machine_configuration_apply`:** your machine can't reach the node on port 50000. `ip route get <node ip>` must say `dev tailscale0`. If `tailscale ping <node ip>` says "no matching peer", the policy file doesn't grant you the VPC CIDR (setup step 2) or the route isn't approved.
 - **Replaced a router:** delete the old, offline device from the Tailscale admin console before applying. Otherwise the hostname lookup can find the stale one.
 - **`kubectl`: no such host `api.<cluster>.internal`:** Tailscale DNS isn't accepted on this machine (`tailscale set --accept-dns`).
 - **Backend errors on init:** check the RustFS keys in `env.sh` and that the NAS is reachable. If uploads fail on checksum headers, add `skip_s3_checksum = true` to `backend.tf`.
