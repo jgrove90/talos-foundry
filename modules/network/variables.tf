@@ -1,34 +1,19 @@
-variable "name_prefix" {
-  description = "Prefix to use for AWS resource names."
+variable "name" {
+  description = "Prefix for resource names (the cluster name)."
   type        = string
-  default     = "talos-foundry"
-}
-
-variable "common_tags" {
-  description = "Common tags to apply to all network resources."
-  type        = map(string)
-  default     = {}
 }
 
 variable "cidr_block" {
-  type    = string
-  default = "10.0.0.0/16"
+  description = "VPC CIDR. Public subnets are /24s at index 0..n, private subnets at index 10..n+10."
+  type        = string
 }
 
-variable "availability_zones" {
-  description = "Optional list of AZs to use. If empty, the module selects available AZs in the region."
-  type        = list(string)
-  default     = []
-}
+variable "az_count" {
+  description = "Number of availability zones to use: 1 (no HA) or 3 (HA)."
+  type        = number
 
-variable "high_availability" {
-  description = "Whether to create subnets across all available AZs. When false, a single AZ is used."
-  type        = bool
-  default     = false
-}
-
-variable "create_internet_gateway" {
-  description = "Whether to create an internet gateway and public route for the VPC."
-  type        = bool
-  default     = true
+  validation {
+    condition     = contains([1, 3], var.az_count)
+    error_message = "az_count must be 1 or 3."
+  }
 }

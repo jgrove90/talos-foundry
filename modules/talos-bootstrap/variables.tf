@@ -4,7 +4,7 @@ variable "cluster_name" {
 }
 
 variable "control_plane_nodes" {
-  description = "List of control plane node IPs reachable by Terraform for Talos API operations."
+  description = "Control plane private IPs. Terraform reaches them through the Tailscale subnet route."
   type        = list(string)
 
   validation {
@@ -14,31 +14,38 @@ variable "control_plane_nodes" {
 }
 
 variable "cluster_endpoint" {
-  description = "Optional explicit Kubernetes API endpoint (for example, load balancer VIP)."
+  description = "Kubernetes API endpoint, e.g. https://api.talos-prod.internal:6443 (ADR 008)."
   type        = string
-  default     = ""
 }
 
 variable "talos_version" {
-  description = "Talos version contract used to generate machine secrets and config."
+  description = "Talos machine config contract (vX.Y)."
   type        = string
-  default     = "v1.12"
 }
 
-variable "apply_mode" {
-  description = "Apply mode for talos_machine_configuration_apply (for example, auto, staged)."
+variable "kubernetes_version" {
+  description = "Kubernetes version installed at bootstrap, e.g. 1.36.8. Later upgrades go through `talosctl upgrade-k8s`."
   type        = string
-  default     = "auto"
 }
 
-variable "controlplane_config_patches" {
-  description = "Optional list of YAML patches applied to generated control plane machine config."
+variable "config_patches" {
+  description = "YAML patches applied to the control plane machine config (e.g. the Cilium patch)."
   type        = list(string)
   default     = []
 }
 
+variable "worker_config_patches" {
+  description = "YAML patches applied to the worker machine config (Karpenter user data). Keep manifests out: EC2 user data is limited to 16 KB."
+  type        = list(string)
+  default     = []
+}
+
+variable "network_ready" {
+  description = "Any value that is only known once the nodes are reachable (the Tailscale router's approved routes). Config apply waits for it."
+  type        = any
+}
+
 variable "config_output_dir" {
-  description = "Directory where talosconfig and kubeconfig are written after bootstrap."
+  description = "Directory where talosconfig and kubeconfig are written."
   type        = string
-  default     = ""
 }

@@ -1,212 +1,133 @@
 # talos-foundry
 
-Terraform for provisioning a Talos Kubernetes control plane on AWS, with private subnet access routed through a dedicated Tailscale subnet router.
+Terraform for a self-managed Talos Linux Kubernetes control plane on AWS (us-west-2). Nodes are private-only and reachable over Tailscale. Cilium is the CNI and replaces kube-proxy.
 
-## What This Repo Deploys
+## What it deploys
 
-- An AWS VPC with public and private subnets.
-- A NAT instance for outbound access from private subnets.
-- Security groups and IAM instance profile for cluster nodes.
-- Talos control plane EC2 instances.
-- A dedicated Tailscale router EC2 instance so Terraform and operators can reach private Talos nodes.
-- Talos bootstrap resources that generate `talosconfig` and `kubeconfig` into the selected environment's `credentials/` directory.
+- A VPC with a public and a private subnet per availability zone, and an fck-nat instance per AZ.
+- Talos control plane nodes (official Sidero Labs AMI, pinned release).
+- Tailscale subnet routers, joined and approved through the Tailscale Terraform provider, with split DNS for the cluster's private zone.
+- A Route 53 private zone: `api.<cluster_name>.internal` is the Kubernetes API endpoint.
+- Cilium (with Envoy for L7 features), installed by Talos at bootstrap. No Flannel, no kube-proxy.
+- `talosconfig` and `kubeconfig` in `enviroments/<env>/credentials/`.
 
-This repo does not provision worker nodes directly. The current intent is control plane provisioning first, with worker capacity managed separately.
+Not yet included: worker nodes (planned: Karpenter), cloud controller manager, storage drivers.
 
-## Repository Layout
+## One choice: high availability
+
+| `high_availability` | AZs | Control plane nodes | NAT instances | Tailscale routers |
+|---|---|---|---|---|
+| `false` (dev default) | 1 | 1 | 1 | 1 |
+| `true` (prod default) | 3 | 3 | 3 | 2 |
+
+Security groups are always strict: no inbound access except from the Tailscale routers and between nodes, and outbound only HTTPS plus traffic inside the VPC. See [ADR 010](docs/decisions/010-simplified-deployment-model.md).
+
+## Layout
 
 ```text
-.
-├── enviroments/
-│   ├── dev/
-│   └── prod/
-├── modules/
-│   ├── compute/
-│   ├── network/
-│   ├── security/
-│   ├── talos-bootstrap/
-│   └── vpn-tailscale/
-└── providers.tf
+Makefile                 everyday commands (make help)
+env.sh.example           template for env.sh (gitignored)
+enviroments/{dev,prod}/  thin root modules: backend, providers, one module call
+modules/
+  cluster/               wires everything together; the HA switch lives here
+  network/               VPC, subnets, IGW, fck-nat per AZ
+  security/              strict security groups
+  compute/               Talos control plane instances
+  private-dns/           Route 53 private zone + api record
+  tailscale-router/      router instances + Tailscale keys, route approval, split DNS
+  cilium/                renders the Cilium chart into a Talos config patch
+  talos-bootstrap/       Talos PKI, machine config, etcd bootstrap, credentials
+docs/                    architecture, development, ADRs
 ```
 
-## Bare Minimum Prerequisites
+## Prerequisites
 
-Before you run Terraform, have all of the following ready:
+Tools: Terraform >= 1.11, `make`, `talosctl`, `kubectl`, AWS CLI (for `make router-shell`), Tailscale on your workstation.
 
-1. AWS credentials with permission to create VPC, EC2, route tables, security groups, IAM roles, and instance profiles.
-2. Terraform `>= 1.0`.
-3. A Tailscale tailnet and a reusable auth key for the subnet router.
-4. An SSH public key if you want Terraform to manage the Tailscale router EC2 key pair.
-5. Network access from your machine to Tailscale so you can later reach the private Talos control plane IPs.
+### One-time tailnet setup
 
-Recommended local tools:
+1. In the tailnet policy file, let admins own the router tag:
+   ```json
+   "tagOwners": { "tag:aws-vpc-router": ["autogroup:admin"] }
+   ```
+2. Let your devices reach the VPC. Only needed if you replaced the default allow-all policy; without it the router is invisible to you (`tailscale ping <node ip>`: "no matching peer") and the apply hangs at `talos_machine_configuration_apply`. Use your VPC CIDR:
+   ```json
+   "grants": [{ "src": ["autogroup:member"], "dst": ["10.20.0.0/16"], "ip": ["*"] }]
+   ```
+3. Create an OAuth client (admin console → Settings → Trust credentials) with scopes `auth_keys` (tag `tag:aws-vpc-router`), `devices:core:read`, `devices:routes` and `dns`.
+4. On Linux workstations, accept routes and DNS: `tailscale set --accept-routes --accept-dns`.
 
-- `talosctl`
-- `kubectl`
+Terraform does the rest: auth keys, route approval and split DNS. It doesn't manage the policy file, because that would overwrite your other tailnet rules.
 
-## How Access Works
+### Credentials
 
-The control plane instances are launched in private subnets. Terraform bootstraps Talos by connecting to those private node IPs, so the Tailscale router is part of the deployment path, not an optional extra.
+- **AWS:** a named AWS CLI profile (static keys or SSO). Pick it with `AWS_PROFILE` (default `default`).
+- **`env.sh`:** `cp env.sh.example env.sh` and fill in the RustFS state backend keys and the Tailscale OAuth client. Only the Makefile loads it.
 
-High-level flow:
+Keep real AWS credentials out of `AWS_ACCESS_KEY_ID` in `env.sh`. Those variables belong to the state backend; the AWS provider deliberately uses the profile instead.
 
-1. Terraform creates the VPC, routing, security groups, control plane nodes, and Tailscale router.
-2. The Tailscale router joins your tailnet and advertises the VPC CIDR.
-3. Your workstation reaches the private Talos IPs through Tailscale.
-4. The `talos-bootstrap` module applies machine config, bootstraps the first control plane node, and writes local credentials.
-
-## Tailscale Requirements
-
-At minimum, set these environment values in the selected environment's `terraform.tfvars`:
-
-- `tailscale_auth_key`
-- `tailscale_advertise_routes`
-- `tailscale_router_key_name`
-- `manage_tailscale_router_key_pair`
-- `tailscale_router_public_key_path`
-- `tailscale_router_private_ip`
-- `tailscale_router_hostname`
-
-Important operational notes:
-
-- The router advertises the VPC CIDR, for example `10.20.0.0/16` in prod.
-- Depending on your Tailscale policy, you may need to approve the new device, advertised route, or tag in the Tailscale admin console before private subnet access works.
-- The router instance does not receive a public IP. Access is expected to come through Tailscale.
-- Do not commit Tailscale auth keys into `terraform.tfvars`. Pass them through a secure secret source or `TF_VAR_tailscale_auth_key`.
-
-Example:
+## Deploy
 
 ```bash
-export TF_VAR_tailscale_auth_key="tskey-auth-..."
+echo 'vpc_cidr_block = "10.20.0.0/16"' > enviroments/dev/terraform.tfvars
+
+make init ENV=dev
+make plan ENV=dev        # read it; look for "must be replaced" on control plane instances
+make apply ENV=dev
 ```
 
-## Environment Quick Start
+Use `ENV=prod` for production. Optional tfvars: `tags`, `high_availability` (to override the environment default), and the version pins (`talos_version`, `kubernetes_version`, `cilium_version`).
 
-Pick one environment and deploy from that directory.
+The VPC CIDR must not overlap `10.244.0.0/16` (pods), `10.96.0.0/12` (services), or other routes in your tailnet.
 
-### Development
-
-Development is the cheaper test path. It still uses private subnets plus the Tailscale router for Talos access.
-
-1. Open [enviroments/dev/terraform.tfvars](/home/jgrove/git/talos-foundry/enviroments/dev/terraform.tfvars) and set:
-	- `vpc_cidr_block`
-	- `common_tags`
-	- `tailscale_router_key_name`
-	- `tailscale_router_public_key_path`
-	- `tailscale_router_private_ip`
-	- `tailscale_advertise_routes`
-	- `tailscale_router_hostname`
-2. Provide the Tailscale auth key securely, preferably via `TF_VAR_tailscale_auth_key`.
-3. Deploy:
+## Use the cluster
 
 ```bash
-cd enviroments/dev
-terraform init
-terraform plan
-terraform apply
+make health ENV=dev            # talosctl health
+make nodes ENV=dev             # kubectl get nodes
+make cilium ENV=dev            # Cilium pods
+make karpenter ENV=dev         # Karpenter, NodePools, NodeClaims, nodes
+make router-shell ENV=dev      # shell on the Tailscale router (SSM)
+make k9s ENV=dev               # k9s on this cluster
+make shell ENV=dev             # subshell where kubectl/k9s/talosctl use this cluster; `exit` to leave
+eval "$(make -s kubeconfig ENV=dev)"   # same, but in your current shell
 ```
 
-4. Wait until the Tailscale router appears in your tailnet and the advertised route is active.
-5. Confirm the credentials were written to [enviroments/dev/credentials](/home/jgrove/git/talos-foundry/enviroments/dev/credentials).
+These only change the environment of that command or subshell, so your default `~/.kube/config` and `~/.talos/config` (for example a home lab) stay as they are.
 
-### Production
+## Upgrades
 
-Production adds multi-AZ control plane nodes, strict egress, and private-only node access.
+All three are rolled out by `talosctl` first; then the matching variable is updated so new nodes launch on the same version.
 
-1. Open [enviroments/prod/terraform.tfvars](/home/jgrove/git/talos-foundry/enviroments/prod/terraform.tfvars) and set:
-	- `vpc_cidr_block`
-	- `control_plane_private_ips`
-	- `talos_api_allowed_cidrs`
-	- `common_tags`
-	- `tailscale_router_key_name`
-	- `tailscale_router_public_key_path`
-	- `tailscale_router_private_ip`
-	- `tailscale_advertise_routes`
-	- `tailscale_router_hostname`
-2. Provide the Tailscale auth key securely, preferably via `TF_VAR_tailscale_auth_key`.
-3. Deploy:
+- **Talos:** `talosctl upgrade --image ghcr.io/siderolabs/installer:<version>` node by node, then set `talos_version`.
+- **Kubernetes:** `talosctl upgrade-k8s --to <version>`, then set `kubernetes_version`. Stay on 1.36 until Cilium supports 1.37. A new minor also needs the matching AWS CCM image in `modules/aws-ccm/locals.tf` (the plan fails until it matches) and a Karpenter version that supports it (`modules/karpenter/locals.tf`, see Karpenter's compatibility matrix), pushed with another `talosctl upgrade-k8s`.
+- **Workers:** never upgraded in place. A changed Talos version or worker config changes the `EC2NodeClass`; after `talosctl upgrade-k8s` pushes it, Karpenter sees the drift and replaces workers one by one.
+- **Cilium:** set `cilium_version`, `make apply`, then `talosctl upgrade-k8s --to <current k8s version>` to push the new manifest. Talos only creates inline manifests at bootstrap, so the apply on its own changes nothing in the cluster.
+
+## Worker nodes (Karpenter)
+
+Workers appear when pods don't fit anywhere and disappear when they're empty. To watch it happen:
 
 ```bash
-cd enviroments/prod
-terraform init
-terraform plan
-terraform apply
+make shell ENV=dev
+kubectl create deployment inflate --image=registry.k8s.io/pause:3.10 --replicas=0
+kubectl set resources deployment inflate --requests=cpu=500m,memory=512Mi
+kubectl scale deployment inflate --replicas=5
+kubectl get nodeclaims -w                        # Karpenter launches an instance
+kubectl get nodes -w                             # the Talos worker joins in ~1-2 min
+kubectl scale deployment inflate --replicas=0    # the empty node is removed after ~1 min
+kubectl delete deployment inflate
 ```
 
-4. Approve the Tailscale router or route advertisement if your tailnet requires it.
-5. Confirm the credentials were written to [enviroments/prod/credentials](/home/jgrove/git/talos-foundry/enviroments/prod/credentials).
-
-## Minimal End-to-End Deployment Steps
-
-If you only need the shortest working path, use this checklist:
-
-1. Export AWS credentials in your shell.
-2. Export `TF_VAR_tailscale_auth_key`.
-3. Set the chosen environment's `terraform.tfvars` values for CIDR, tags, router key pair, and router private IP.
-4. Run `terraform init`, `terraform plan`, and `terraform apply` from `enviroments/dev` or `enviroments/prod`.
-5. In Tailscale, confirm the subnet router is online and its advertised route is approved.
-6. Use the generated `talosconfig` and `kubeconfig` from that environment's `credentials/` directory.
-
-## Using the Generated Credentials
-
-After a successful apply, Terraform writes:
-
-- `credentials/talosconfig`
-- `credentials/kubeconfig`
-
-Example:
-
-```bash
-cd enviroments/prod
-talosctl --talosconfig credentials/talosconfig version
-KUBECONFIG=credentials/kubeconfig kubectl get nodes
-```
-
-## What to Configure in Each Environment
-
-The most important variables live in each environment directory.
-
-Common values to review:
-
-- `cluster_name`
-- `environment`
-- `vpc_cidr_block`
-- `common_tags`
-- `control_plane_private_ips`
-- `talos_api_allowed_cidrs`
-- `enable_strict_egress`
-- `tailscale_auth_key`
-- `tailscale_advertise_routes`
-- `tailscale_router_key_name`
-- `manage_tailscale_router_key_pair`
-- `tailscale_router_public_key_path`
-- `tailscale_router_private_ip`
-- `tailscale_router_hostname`
-
-## Current Operational Notes
-
-- The AWS provider region is fixed in [providers.tf](/home/jgrove/git/talos-foundry/providers.tf).
-- Production currently uses a local Terraform backend in [enviroments/prod/backend.tf](/home/jgrove/git/talos-foundry/enviroments/prod/backend.tf), so set up remote state before treating it as team-safe.
-- The Talos bootstrap phase requires private connectivity to the control plane nodes. If the Tailscale route is not active, bootstrap will fail.
+The NodePool is capped at 8 vCPUs (32 with HA) in `modules/cluster/locals.tf`. Workers boot the same Talos AMI as the control plane, with the worker machine config as EC2 user data.
 
 ## Troubleshooting
 
-### Terraform apply cannot reach Talos nodes
+- **Apply hangs at `data.tailscale_device.router`:** the router hasn't joined within 10 minutes. Open a shell on it (`make router-shell`, or the EC2 serial console) and read `/var/log/tailscale-router-bootstrap.log`. Common causes: the OAuth client doesn't own `tag:aws-vpc-router`, or the NAT isn't passing traffic.
+- **Apply hangs at `talos_machine_configuration_apply`:** your machine can't reach the node on port 50000. `ip route get <node ip>` must say `dev tailscale0`. If `tailscale ping <node ip>` says "no matching peer", the policy file doesn't grant you the VPC CIDR (setup step 2) or the route isn't approved.
+- **NodeClaim never becomes Ready:** `kubectl describe nodeclaim <name>` and `kubectl -n kube-system logs deploy/karpenter`. `AccessDenied` means an IAM gap. A launched instance that never joins: EC2 console → instance → Actions → Monitor → Get system log (Talos prints to the serial console).
+- **Replaced a router:** delete the old, offline device from the Tailscale admin console before applying. Otherwise the hostname lookup can find the stale one.
+- **`kubectl`: no such host `api.<cluster>.internal`:** Tailscale DNS isn't accepted on this machine (`tailscale set --accept-dns`).
+- **Backend errors on init:** check the RustFS keys in `env.sh` and that the NAS is reachable. If uploads fail on checksum headers, add `skip_s3_checksum = true` to `backend.tf`.
 
-Check these first:
-
-1. The Tailscale router instance is online in your tailnet.
-2. The advertised route is approved.
-3. Your workstation is connected to Tailscale.
-4. The selected environment's VPC CIDR matches the route being advertised.
-
-### Router key pair creation fails
-
-If `manage_tailscale_router_key_pair = true`, both of these must be set:
-
-- `tailscale_router_key_name`
-- `tailscale_router_public_key_path`
-
-### No credentials were written
-
-Check whether the `talos-bootstrap` step failed after infrastructure creation. The bootstrap module writes credentials only after it can talk to the control plane.
+More: [architecture](docs/architecture.md), [development](docs/development.md), [decisions](docs/decisions/README.md).

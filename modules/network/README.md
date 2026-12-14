@@ -1,31 +1,22 @@
 # Network Module
 
-This module creates a VPC with public and private subnets, plus optional internet gateway support.
+VPC with one public and one private `/24` per availability zone, an internet gateway, and one fck-nat instance per AZ.
 
-## Features
-
-- `high_availability` toggles between a single-AZ deployment and multi-AZ deployments
-- `availability_zones` may be provided explicitly, otherwise the module selects available AZs automatically
-- Public and private subnet creation with consistent CIDR assignment
-- Public route table and optional Internet Gateway
-- Tagged resources using `common_tags` and `name_prefix`
+- `az_count = 1` (no HA) or `3` (HA). AZs are the first `az_count` available AZs in the region, sorted by name.
+- Public subnets: `cidrsubnet(cidr_block, 8, i)` (e.g. `10.20.0.0/24`). Private subnets: `cidrsubnet(cidr_block, 8, i + 10)` (e.g. `10.20.10.0/24`).
+- Each AZ has its own private route table; its `0.0.0.0/0` route goes to that AZ's NAT instance.
+- `private_subnet_ids` is only returned once the NAT instances exist, so anything launched into those subnets has egress on first boot.
 
 ## Inputs
 
-| Name | Description | Type | Default |
-|------|-------------|------|---------|
-| `name_prefix` | Prefix for all resource names | `string` | `talos-foundry` |
-| `common_tags` | Common tags applied to all resources | `map(string)` | `{}` |
-| `cidr_block` | VPC CIDR block | `string` | `10.0.0.0/16` |
-| `availability_zones` | Optional AZ list; module discovers AZs if empty | `list(string)` | `[]` |
-| `high_availability` | Create resources across all selected AZs when true | `bool` | `false` |
-| `create_internet_gateway` | Create an Internet Gateway and public route | `bool` | `true` |
+| Name | Description | Type |
+|------|-------------|------|
+| `name` | Prefix for resource names (the cluster name) | `string` |
+| `cidr_block` | VPC CIDR | `string` |
+| `az_count` | 1 or 3 | `number` |
 
 ## Outputs
 
 - `vpc_id`
-- `public_subnets`
-- `private_subnets`
-- `public_route_table_id`
-- `private_route_table_ids`
+- `private_subnet_ids`
 - `availability_zones`

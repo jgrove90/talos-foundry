@@ -13,12 +13,19 @@ resource "talos_machine_secrets" "this" {
   talos_version = var.talos_version
 }
 
+# Gate: config apply only starts once the subnet route is live. A resource
+# (not module-level depends_on) keeps the data sources above readable at plan.
+resource "terraform_data" "network_ready" {
+  input = var.network_ready
+}
+
 resource "talos_machine_configuration_apply" "controlplane_bootstrap" {
   client_configuration        = talos_machine_secrets.this.client_configuration
   machine_configuration_input = data.talos_machine_configuration.controlplane.machine_configuration
   node                        = local.bootstrap_node
   endpoint                    = local.bootstrap_node
-  apply_mode                  = var.apply_mode
+
+  depends_on = [terraform_data.network_ready]
 }
 
 resource "talos_machine_bootstrap" "this" {
@@ -30,13 +37,12 @@ resource "talos_machine_bootstrap" "this" {
 }
 
 resource "talos_machine_configuration_apply" "controlplane_followers" {
-  count = max(length(local.control_plane_nodes) - 1, 0)
+  count = length(local.follower_nodes)
 
   client_configuration        = talos_machine_secrets.this.client_configuration
   machine_configuration_input = data.talos_machine_configuration.controlplane.machine_configuration
-  node                        = local.control_plane_nodes[count.index + 1]
-  endpoint                    = local.control_plane_nodes[count.index + 1]
-  apply_mode                  = var.apply_mode
+  node                        = local.follower_nodes[count.index]
+  endpoint                    = local.follower_nodes[count.index]
 
   depends_on = [talos_machine_bootstrap.this]
 }
